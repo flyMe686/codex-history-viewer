@@ -2,7 +2,7 @@
 
 Browse, search, organize, and resume past Codex CLI / Claude Code sessions through the official VS Code extensions or prepared CLI commands.
 
-Latest release: **2.20.1** (2026-10-30).
+Latest release: **2.99.0** (2026-10-30).
 
 ![Codex History Viewer screenshot](media/screenshot.png)
 
