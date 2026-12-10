@@ -1,4 +1,6 @@
 import * as path from "node:path";
+import { isClaudeAdvisorBlock } from "./claudeAdvisor";
+import { isClaudeTranscriptNoticeRecord } from "./claudeTranscriptNotice";
 import { projectCodexFollowupContent } from "../sessions/codexFollowup";
 import type {
   ChatAttachment,
@@ -22,6 +24,7 @@ import {
   addUnavailablePlaceholderIfNeeded,
   extractImageAttachmentFromItem,
   isPotentialImageAttachmentItem,
+  isSuppressedInputAudioImageCandidate,
   stripImagePlaceholders,
 } from "./chatImageAttachments";
 import {
@@ -84,6 +87,7 @@ export interface ExtractedCodexTextContent {
 
 export interface ClaudeRequestInterruptionContent {
   scope: ChatSystemEventScope;
+  reason?: "sessionEnded" | "agentProcessEnded";
 }
 
 export interface ClaudeLocalCommandOutputContent {
@@ -184,6 +188,7 @@ export function isClaudeRequestReplayMetadataRecord(value: unknown): boolean {
 
 export function detectClaudeMaterializedMessageRole(obj: any): "user" | "assistant" | null {
   if (isClaudeRequestReplayMetadataRecord(obj)) return null;
+  if (isClaudeTranscriptNoticeRecord(obj)) return null;
   if (isClaudeQueuedPromptRecord(obj)) return null;
 
   const messageRole = typeof obj?.message?.role === "string" ? obj.message.role : "";
@@ -237,7 +242,8 @@ export function extractCodexTextContent(content: unknown): ExtractedCodexTextCon
       const stripped = stripImagePlaceholders(maybeText);
       const files = extractCodexFilesMentionedFromText(stripped.text);
       if (files.text) texts.push(files.text);
-      if (stripped.placeholderCount > 0 || files.attachments.length > 0 || isPotentialImageAttachmentItem(obj)) {
+      if (stripped.placeholderCount > 0 || files.attachments.length > 0 || isPotentialImageAttachmentItem(obj) ||
+        isSuppressedInputAudioImageCandidate(obj)) {
         hasNonTextContent = true;
       }
       continue;
@@ -271,6 +277,7 @@ export function extractCodexCompactUserText(content: unknown, extractedText: str
   if (questionReplies) return formatCodexQuestionRepliesText(questionReplies);
   const textOnlyContent = extractCodexTextOnlyContentForContext(content);
   if (textOnlyContent !== null) {
+    if (isCodexProtocolContextText(textOnlyContent)) return null;
     const fileReferences = extractCodexFilesMentionedFromText(textOnlyContent);
     if (fileReferences.attachments.length > 0) {
       return extractCompactUserText(fileReferences.text);
@@ -320,7 +327,35 @@ function extractCodexTextOnlyContentForContext(content: unknown): string | null 
   return texts.length > 0 ? texts.join("\n") : null;
 }
 
-export function extractClaudeRequestInterruptionContent(content: unknown): ClaudeRequestInterruptionContent | null {
+export function extractClaudeRequestInterruptionContent(content: unknown, record?: unknown): ClaudeRequestInterruptionContent | null {
+  const obj = record && typeof record === "object" && !Array.isArray(record)
+    ? record as Record<string, unknown> : undefined;
+  if (obj?.interruptedByShutdown === true) {
+    // Strict shutdown validation must never fall back to permissive legacy extraction.
+    if (obj.type !== "user" || detectClaudeMaterializedMessageRole(obj) !== "user") return null;
+    let text: string;
+    if (typeof content === "string") text = content;
+    else if (Array.isArray(content) && content.length > 0) {
+      const texts: string[] = [];
+      for (const item of content) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+        if (item.type !== "text" || typeof item.text !== "string" || isPotentialImageAttachmentItem(item)) return null;
+        texts.push(item.text);
+      }
+      text = texts.join("");
+    } else return null;
+    if (hasClaudeIdeTag(text) || stripImagePlaceholders(text).placeholderCount > 0) return null;
+    const normalized = normalizeNewlines(text).trim();
+    const scope = getClaudeRequestInterruptedScope(normalized);
+    if (scope) return { scope, reason: "sessionEnded" };
+    if (normalized === "[Request interrupted: the session ended before this agent finished. Nobody asked it to stop.]") {
+      return { scope: "request", reason: "sessionEnded" };
+    }
+    if (normalized === "[Agent call interrupted: the process running this conversation stopped before this agent finished, so it returned no result. Nobody asked it to stop.]") {
+      return { scope: "request", reason: "agentProcessEnded" };
+    }
+    return null;
+  }
   if (!hasTextCandidate(content, "Request interrupted by user")) return null;
 
   if (typeof content === "string") {
@@ -394,6 +429,12 @@ export function extractClaudeLocalCommandOutputContent(content: unknown): Claude
 function toClaudeRequestInterruptionContent(text: string): ClaudeRequestInterruptionContent | null {
   const scope = getClaudeRequestInterruptedScope(text);
   return scope ? { scope } : null;
+}
+
+export function hasSuppressedInputAudioImageCandidate(content: unknown): boolean {
+  return normalizeContentItems(content).some((item) =>
+    item !== null && typeof item === "object" && !Array.isArray(item) && isSuppressedInputAudioImageCandidate(item),
+  );
 }
 
 export async function extractCodexMessageContent(
@@ -1140,6 +1181,7 @@ export async function extractClaudeMessageContent(
       for (const item of items) {
         if (!item || typeof item !== "object") continue;
         const obj = item as Record<string, unknown>;
+        if (isClaudeAdvisorBlock(obj)) continue;
         const image = await extractImageAttachmentFromItem(obj, sessionCwd, imageOptions);
         if (image) images.push(image);
       }
@@ -1183,6 +1225,7 @@ export async function extractClaudeMessageContent(
     for (const item of items) {
       if (!item || typeof item !== "object") continue;
       const obj = item as Record<string, unknown>;
+      if (isClaudeAdvisorBlock(obj)) continue;
       const type = normalizeType(readStringField(obj, "type"));
       if (type === "document") {
         attachments.push(extractClaudeDocumentAttachment(obj));
@@ -1596,7 +1639,7 @@ export function hasClaudeAttachmentLikeContent(content: unknown): boolean {
     if (!item || typeof item !== "object") continue;
     const obj = item as Record<string, unknown>;
     const type = normalizeType(readStringField(obj, "type"));
-    if (type === "document" || isPotentialImageAttachmentItem(obj)) return true;
+    if (type === "document" || isPotentialImageAttachmentItem(obj) || isSuppressedInputAudioImageCandidate(obj)) return true;
     const text = readStringField(obj, "text");
     if (text && (hasClaudeStructuredAttachmentTag(text) || hasClaudeIdeTag(text) || stripImagePlaceholders(text).placeholderCount > 0)) {
       return true;

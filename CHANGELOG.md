@@ -2,6 +2,96 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.0.2] - 2026-12-02
+
+### Added
+
+- Added an optional History filter to hide Codex sessions that contain only metadata. It is off by default and saved per VS Code workspace. Toggle it from **... > Codex > Hide Metadata-only Sessions** or **Filter History...**. When a message is added to a session, it can appear again after History refreshes. ([#26](https://github.com/HizTam/codex-history-viewer/issues/26))
+- Added a notice card for empty Session Viewer timelines. The card identifies available details such as the execution environment or tool execution records and offers a **Show details** button. If the session has no conversation or details to display, the card explains that the timeline is empty.
+
+### Security
+
+- Updated the build-only `minimatch` dependency used for VSIX packaging to 11.0.10 to address CVE-2026-118764 and CVE-2026-140006.
+
+The first History load after updating may take longer while the history cache is rebuilt.
+
+## [3.0.1] - 2026-12-01
+
+### Added
+
+- Added a **Context compaction summary** label to Claude Code compaction summaries in the Session Viewer's detailed view.
+- Added support for Claude Code's named plugin notes in the Session Viewer's detailed view, history search, and **Open Session as Markdown**.
+- Added automatic model switch notices for Claude Code in the Session Viewer's detailed view and **Open Session as Markdown**. Each notice shows the previous and replacement models, along with the reason when recognized.
+
+### Fixed
+
+- Fixed incorrect message positions in **Open Session as Markdown** when the history contains mixed line endings.
+- Fixed Claude Code turn grouping when a saved notification appears between records for the same response.
+
+### Security
+
+- Updated the bundled Zstandard decoder to 1.6.0 to address CVE-2026-124851 in compressed Codex histories.
+
+The first search after updating may take longer while the search index is rebuilt.
+
+## [3.0.0] - 2026-11-22
+
+### Added
+
+- Added Antigravity as a history source. Enable it in the history source settings to use it in History, Pinned, project views, Search, and History Insights.
+- Added an optional SQLite backend for history, search, and analysis caches. File-based caching is the default. In supported environments, enable SQLite under **Open Settings > General > Cache**.
+- Added collapsible cards for Claude Code voice call transcripts. Transcripts can be copied or exported to Markdown and are excluded from user request and turn counts.
+- Added tool cards that show Claude Code Advisor calls and their result status.
+
+### Changed
+
+- Reduced memory usage when searching large histories by reading indexed messages incrementally. SQLite mode also reuses indexed content during updates and narrows candidates for supported text and regular expression searches.
+
+### Fixed
+
+- Fixed Codex page-selection and snapshot records appearing as ordinary user messages or affecting search results and session titles.
+
+**Note**
+
+SQLite mode is opt-in. For official desktop VS Code, version 1.123.0 or later is the compatibility guideline. If SQLite mode is enabled but cannot be used, the extension falls back to file-based caching. The first history load or search after updating or switching cache backends may take longer while the required caches are rebuilt.
+
+## [2.21.0] - 2026-11-12
+
+### Added
+
+- Added support for displaying the remaining percentages for the 5-hour and weekly usage limits and the remaining credit balance in the Codex turn timeline. Disabled by default; requires Basic or Live turn timeline mode.
+
+### Changed
+
+- Agent Runs for Codex and Claude Code now supports loading additional items beyond the initial display limits.
+- Updated Node.js used for development and builds to **24.22.3** to include the November 2026 security fixes.
+
+### Fixed
+
+- Fixed Codex audio references being displayed as image attachments.
+
+## [2.20.2] - 2026-11-10
+
+### Fixed
+
+- Fixed excessive memory usage when processing large search indexes, which could crash the extension host and cause repeated index rebuilds. ([#23](https://github.com/HizTam/codex-history-viewer/issues/23))
+- Fixed some messages and tool results preserved during compaction in Claude Code child agent histories being missing from the Session Viewer, search, and statistics.
+- Fixed Claude Code session and agent process shutdown interruptions being incorrectly classified in the Session Viewer, search, and statistics.
+- Fixed **Open Session as Markdown** treating Claude Code interruptions as numbered user messages, so subsequent message numbers match the Session Viewer.
+- Fixed incorrect diff message numbers and navigation targets in **File AI Change History** when Claude Code histories contain messages with only images or documents.
+
+Note: Caches are rebuilt automatically when needed after updating, so the first history load, search, or use of File AI Change History or History Insights may take longer.
+
+## [2.20.1] - 2026-11-07
+
+### Fixed
+
+- Fixed search index save and load failures that could make full-text search unavailable with large history datasets. ([#21](https://github.com/HizTam/codex-history-viewer/issues/21))
+- Fixed **Open in History** in **File AI Change History** opening an additional dedicated tab when the same session was already open in a temporary tab.
+- Fixed earlier navigation requests overriding the destination when opening changes in quick succession from **File AI Change History**.
+
+Note: The search cache format has changed. The cache is rebuilt automatically when needed, so the first search or File AI Change History load after updating may take longer.
+
 ## [2.99.0] - 2026-10-30
 
 ### Added

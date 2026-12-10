@@ -1,8 +1,12 @@
 import { isClaudeTaskNotificationRecord, projectClaudeTaskNotification } from "../chat/claudeTaskNotification";
+import { isClaudeVoiceCallRecord, projectClaudeVoiceCall, readClaudeVoiceCallLegacyPresentation } from "../chat/claudeVoiceCall";
 import { extractClaudeSystemReminder } from "../chat/claudeSystemReminder";
 import { isClaudeCompactSummaryRecord } from "../chat/claudeCompactSummary";
 import { extractClaudeProgress } from "../chat/claudeProgress";
+import { getClaudeAdvisorStatusLabel, isClaudeAdvisorBlock, readClaudeAdvisorEvents } from "../chat/claudeAdvisor";
+import { isClaudeTranscriptNoticeRecord, readClaudeTranscriptNotice, type ClaudeTranscriptNotice } from "../chat/claudeTranscriptNotice";
 import { ClaudeQueuedInputTracker } from "../chat/claudeQueuedInput";
+import { renderAntigravityTranscript } from "./antigravityTranscriptRenderer";
 import * as path from "node:path";
 import { t } from "../i18n";
 import { extractClaudeTerminalOutput } from "../chat/claudeTerminalOutput";
@@ -10,12 +14,16 @@ import { normalizeWhitespace } from "../utils/textUtils";
 import { tryReadSessionMeta } from "../sessions/sessionSummary";
 import type { SessionSource, SessionSummary } from "../sessions/sessionTypes";
 import { readSessionJsonlRecords } from "../sessions/codexHistoryBase";
+import { readCodexAnswerRestriction } from "../sessions/codexAnswerVisibility";
 import { formatYmdHmInTimeZone, formatYmdHmsInTimeZone } from "../utils/dateUtils";
 import {
   buildAttachmentSummaryLines,
   detectClaudeMaterializedMessageRole,
   extractClaudeMessageContent,
+  extractClaudeRequestInterruptionContent,
   extractCodexMessageContent,
+  hasSuppressedInputAudioImageCandidate,
+  extractCodexProtocolContextText,
   selectClaudeControlContent,
 } from "../chat/chatAttachments";
 import { createClaudePastedPromptResolver, type ClaudePastedPromptResolver } from "../chat/claudePastedPrompt";
@@ -29,6 +37,7 @@ import {
 } from "../chat/codexResponseItems";
 import {
   normalizeCodexCorrelationId,
+  isCodexCompanionPageRecord,
   readCodexAsyncQuestionMessage,
   readCodexControlToolKind,
   readCodexRolloutRecordKind,
@@ -37,6 +46,15 @@ import {
 interface CodexTranscriptState {
   readonly seenAsyncQuestionIds: Set<string>;
   readonly suppressedControlCallIds: Set<string>;
+}
+
+// Line ranges are zero-based and end-exclusive, matching TextDocument.lineAt.
+export type TranscriptLiteralLineRange = readonly [start: number, end: number];
+
+export interface TranscriptRenderResult {
+  content: string;
+  messageLineMap: Map<number, number>;
+  literalLineRanges?: readonly TranscriptLiteralLineRange[];
 }
 
 // Reads session JSONL and renders the session transcript as Markdown.
@@ -50,7 +68,8 @@ export async function renderTranscript(
     displayCwd?: string | null;
     sessionInventory?: readonly SessionSummary[];
   },
-): Promise<{ content: string; messageLineMap: Map<number, number> }> {
+): Promise<TranscriptRenderResult> {
+  if (path.extname(fsPath).toLowerCase() === ".db") return renderAntigravityTranscript(fsPath, options);
   const timeZone = options.timeZone;
 
   const lines: string[] = [];
@@ -88,6 +107,8 @@ export async function renderTranscript(
   const claudeThinkingState: { durationMs?: number } = {};
   const queuedInputs = new ClaudeQueuedInputTracker();
   const queuedChunks = new Map<number, string>();
+  const seenClaudeNotices = new Set<string>();
+  const literalChunks = new Map<number, number>();
   const codexState: CodexTranscriptState = {
     seenAsyncQuestionIds: new Set(),
     suppressedControlCallIds: new Set(),
@@ -99,7 +120,7 @@ export async function renderTranscript(
     sessionInventory: options.sessionInventory,
   })) {
     const obj = record.value;
-    if (historySource === "claude") {
+    if (historySource === "claude" && !isClaudeVoiceCallRecord(obj)) {
       const input = queuedInputs.accept(obj, record.lineIndex);
       if (input) {
         claudeThinkingState.durationMs = undefined;
@@ -108,8 +129,14 @@ export async function renderTranscript(
         lines.push(`## ${t("chat.claudeQueuedInput")}${timestamp ? ` (${formatIsoToLocal(timestamp, timeZone, { withSeconds: true })})` : ""}\n\n${input.body}\n`);
         continue;
       }
+      if (isClaudeTranscriptNoticeRecord(obj)) {
+        const notice = readClaudeTranscriptNotice(obj, seenClaudeNotices);
+        if (obj.type === "system") claudeThinkingState.durationMs = undefined;
+        if (notice) appendClaudeTranscriptNotice(lines, notice, timeZone, literalChunks);
+        continue;
+      }
     }
-    if (obj?.type === "system") claudeThinkingState.durationMs = undefined;
+    if (obj?.type === "system" && !isClaudeVoiceCallRecord(obj)) claudeThinkingState.durationMs = undefined;
 
     const codexResult = await renderCodexRecord(lines, messageLineMap, {
       obj,
@@ -139,7 +166,7 @@ export async function renderTranscript(
     }
   }
 
-  if (msgIndex === 0 && !Array.from(queuedChunks.values()).some((id) => queuedInputs.isVisible(id))) {
+  if (msgIndex === 0 && literalChunks.size === 0 && !Array.from(queuedChunks.values()).some((id) => queuedInputs.isVisible(id))) {
     lines.push(`(no user/assistant messages)`);
     lines.push(``);
   }
@@ -149,16 +176,45 @@ export async function renderTranscript(
   const messageByChunk = new Map(Array.from(messageLineMap, ([messageIndex, chunkLine]) => [chunkLine - 1, messageIndex]));
   let renderedLine = 1;
   const visibleLines: string[] = [];
+  const literalLineRanges: TranscriptLiteralLineRange[] = [];
   for (const [chunkIndex, chunk] of lines.entries()) {
     const inputId = queuedChunks.get(chunkIndex);
     if (inputId && !queuedInputs.isVisible(inputId)) continue;
-    visibleLines.push(chunk);
+    // Count the same line breaks the virtual document will display, including mixed-EOL tool output.
+    const normalizedChunk = chunk.replace(/\r\n?/gu, "\n");
+    visibleLines.push(normalizedChunk);
+    const literalLineCount = literalChunks.get(chunkIndex);
+    if (literalLineCount) literalLineRanges.push([renderedLine - 1, renderedLine - 1 + literalLineCount]);
     const messageIndex = messageByChunk.get(chunkIndex);
     if (messageIndex !== undefined) messageLineMap.set(messageIndex, renderedLine);
     renderedLine += 1;
-    for (let offset = chunk.indexOf("\n"); offset >= 0; offset = chunk.indexOf("\n", offset + 1)) renderedLine += 1;
+    for (let offset = normalizedChunk.indexOf("\n"); offset >= 0; offset = normalizedChunk.indexOf("\n", offset + 1)) renderedLine += 1;
   }
-  return { content: visibleLines.join("\n"), messageLineMap };
+  return { content: visibleLines.join("\n"), messageLineMap, ...(literalLineRanges.length ? { literalLineRanges } : {}) };
+}
+
+function appendClaudeTranscriptNotice(
+  lines: string[],
+  notice: ClaudeTranscriptNotice,
+  timeZone: string,
+  literalChunks: Map<number, number>,
+): void {
+  lines.push(`## ${notice.kind === "pluginNote" ? t("chat.claudeTranscriptNotice.pluginNote") : t("chat.claudeTranscriptNotice.modelFallback")}`, "");
+  if (notice.timestampIso) lines.push(`- ${t("chat.claudeTranscriptNotice.timestamp")} \`${formatIsoToLocal(notice.timestampIso, timeZone, { withSeconds: true })}\``, "");
+  let body: string;
+  if (notice.kind === "pluginNote") {
+    body = notice.body;
+  } else {
+    const { originalModel, fallbackModel } = notice;
+    body = notice.reason === "highDemand" ? t("chat.claudeTranscriptNotice.modelFallback.highDemand", originalModel, fallbackModel)
+      : notice.reason === "unavailable" ? t("chat.claudeTranscriptNotice.modelFallback.unavailable", originalModel, fallbackModel)
+      : notice.reason === "lastResort" ? t("chat.claudeTranscriptNotice.modelFallback.lastResort", originalModel, fallbackModel)
+      : t("chat.claudeTranscriptNotice.modelFallback.other", originalModel, fallbackModel);
+  }
+  const start = lines.length;
+  appendPlainTextCodeBlock(lines, body);
+  literalChunks.set(start, lines.length - start - 1);
+  if (notice.kind === "pluginNote" && notice.truncated) lines.push(t("chat.crossSession.truncated"), "");
 }
 
 async function renderCodexRecord(
@@ -175,6 +231,20 @@ async function renderCodexRecord(
   const { obj, timeZone, state } = params;
   let { msgIndex, lastToolCallId } = params;
 
+  const restricted = readCodexAnswerRestriction(obj);
+  if (restricted) {
+    const question = restricted.kind === "event" ? restricted.asyncQuestion : undefined;
+    if (question && state.seenAsyncQuestionIds.has(question.itemId)) return { handled: true, msgIndex, lastToolCallId };
+    if (question) state.seenAsyncQuestionIds.add(question.itemId);
+    if (restricted.kind === "message" ? restricted.transcriptIndex : question?.hadText) {
+      msgIndex += 1;
+      messageLineMap.set(msgIndex, lines.length + 1);
+      lines.push(`## [#${msgIndex}] Assistant`, "", t("chat.codexAnswer.restricted"), "");
+      lastToolCallId = undefined;
+    }
+    return { handled: true, msgIndex, lastToolCallId };
+  }
+  if (isCodexCompanionPageRecord(obj)) return { handled: true, msgIndex, lastToolCallId };
   const asyncQuestion = readCodexAsyncQuestionMessage(obj);
   if (asyncQuestion) {
     if (state.seenAsyncQuestionIds.has(asyncQuestion.itemId)) {
@@ -205,13 +275,23 @@ async function renderCodexRecord(
       return { handled: true, msgIndex, lastToolCallId };
     }
 
-    const extracted = await extractCodexMessageContent(obj?.payload?.content, undefined, { enabled: false }, { role });
-    const text = normalizeWhitespace(extracted.text);
+    const content = obj?.payload?.content;
+    const protocolText = role === "user" ? extractCodexProtocolContextText(content) : null;
+    const extracted = protocolText === null
+      ? await extractCodexMessageContent(content, undefined, { enabled: false }, { role })
+      : { text: protocolText, attachments: [] };
+    const text = protocolText ?? normalizeWhitespace(extracted.text);
     const attachmentLines = buildAttachmentSummaryLines(extracted.attachments);
-    if (!text && attachmentLines.length === 0) return { handled: true, msgIndex, lastToolCallId };
+    if (!text && attachmentLines.length === 0) {
+      if (hasSuppressedInputAudioImageCandidate(obj?.payload?.content)) {
+        if (role === "user" || role === "assistant") msgIndex += 1;
+        lastToolCallId = undefined;
+      }
+      return { handled: true, msgIndex, lastToolCallId };
+    }
 
     const ts = typeof obj?.timestamp === "string" ? obj.timestamp : undefined;
-    const ctx = role !== "assistant" && isBoilerplateUserMessage(text) ? " (context)" : "";
+    const ctx = protocolText !== null || (role !== "assistant" && isBoilerplateUserMessage(text)) ? " (context)" : "";
 
     if (role === "user" || role === "assistant") {
       msgIndex += 1;
@@ -348,6 +428,19 @@ async function renderClaudeRecord(
   const { obj, timeZone } = params;
   let { msgIndex, lastToolCallId } = params;
 
+  if (isClaudeVoiceCallRecord(obj)) {
+    const legacy = await readClaudeVoiceCallLegacyPresentation(obj);
+    const voice = projectClaudeVoiceCall(obj, params.lineIndex)!;
+    msgIndex += legacy.messageIncrement;
+    if (legacy.messageIncrement) messageLineMap.set(msgIndex, lines.length + 1);
+    lines.push(`## ${t("chat.claudeVoiceCall.title")}`, "", t("chat.claudeVoiceCall.description"), "");
+    if (voice.timestampIso) lines.push(`- Timestamp: \`${formatIsoToLocal(voice.timestampIso, timeZone, { withSeconds: true })}\``, "");
+    if (voice.invalidContent) lines.push(t("chat.claudeVoiceCall.unavailable"), "");
+    else appendPlainTextCodeBlock(lines, voice.body);
+    if (voice.truncated) lines.push(t("chat.crossSession.truncated"), "");
+    return { handled: true, msgIndex, lastToolCallId };
+  }
+
   const role = detectClaudeMessageRole(obj);
   if (!role) return { handled: false, msgIndex, lastToolCallId };
 
@@ -394,7 +487,22 @@ async function renderClaudeRecord(
   const rawContent = getClaudeMessageContent(obj);
   const parsed = parseClaudeMessageContent(rawContent);
   const pastedPrompt = role === "user" ? await params.pastedPromptResolver?.resolve(obj, rawContent) : undefined;
-  const terminalOutput = extractClaudeTerminalOutput(obj, selectClaudeControlContent(rawContent, pastedPrompt));
+  const controlContent = selectClaudeControlContent(rawContent, pastedPrompt);
+  const interruption = role === "user" ? extractClaudeRequestInterruptionContent(controlContent, obj) : null;
+  if (interruption) {
+    const title = interruption.reason === "sessionEnded" ? t("chat.systemEvent.interrupted.sessionEndedTitle")
+      : interruption.reason === "agentProcessEnded" ? t("chat.systemEvent.interrupted.agentProcessEndedTitle")
+        : interruption.scope === "toolUse" ? t("chat.systemEvent.interrupted.toolUseTitle") : t("chat.systemEvent.interrupted.title");
+    const description = interruption.reason === "sessionEnded" ? t("chat.systemEvent.interrupted.sessionEndedDescription")
+      : interruption.reason === "agentProcessEnded" ? t("chat.systemEvent.interrupted.agentProcessEndedDescription")
+        : t("chat.systemEvent.interrupted.description");
+    lines.push(`## ${title}`, "");
+    const ts = typeof obj?.timestamp === "string" ? obj.timestamp : undefined;
+    if (ts) lines.push(`- Timestamp: \`${formatIsoToLocal(ts, timeZone, { withSeconds: true })}\``, "");
+    lines.push(description, "");
+    return { handled: true, msgIndex, lastToolCallId: undefined };
+  }
+  const terminalOutput = extractClaudeTerminalOutput(obj, controlContent);
   if (terminalOutput) {
     msgIndex += 1;
     messageLineMap.set(msgIndex, lines.length + 1);
@@ -415,7 +523,11 @@ async function renderClaudeRecord(
   const attachmentLines = buildAttachmentSummaryLines(extracted.attachments);
   const ts = typeof obj?.timestamp === "string" ? obj.timestamp : undefined;
   const progress = extractClaudeProgress(obj, params.lineIndex);
+  const advisorEvents = role === "assistant" ? readClaudeAdvisorEvents(obj) : [];
+  const advisorMillis = advisorEvents.length && ts && ts.length <= 128 ? Date.parse(ts) : NaN;
+  const advisorTimestamp = Number.isFinite(advisorMillis) ? new Date(advisorMillis).toISOString() : undefined;
   let progressCursor = 0;
+  let advisorCursor = 0;
   const addThinkingDuration = (duration: number | undefined): void => {
     if (duration === undefined) return;
     const total = (params.thinkingState.durationMs ?? 0) + duration;
@@ -428,9 +540,20 @@ async function renderClaudeRecord(
     params.thinkingState.durationMs = undefined;
   };
   // Preserve block order and carry empty thinking time to the next exported output once.
-  const appendProgressThrough = (blockIndex: number): void => {
-    while (progressCursor < progress.length && progress[progressCursor]!.blockIndex <= blockIndex) {
-      const entry = progress[progressCursor++]!;
+  const appendAnnotationsThrough = (blockIndex: number): void => {
+    while (true) {
+      const entry = progress[progressCursor];
+      const advisor = advisorEvents[advisorCursor];
+      if (advisor && advisor.blockIndex <= blockIndex && (!entry || advisor.blockIndex < entry.blockIndex)) {
+        advisorCursor += 1;
+        lines.push(`## [tool] ${t("chat.claudeAdvisor.title")}`);
+        if (advisorTimestamp) lines.push(`- Timestamp: \`${formatIsoToLocal(advisorTimestamp, timeZone, { withSeconds: true })}\``);
+        lines.push("", getClaudeAdvisorStatusLabel(advisor.status), "");
+        lastToolCallId = undefined;
+        continue;
+      }
+      if (!entry || entry.blockIndex > blockIndex) return;
+      progressCursor += 1;
       if (entry.kind === "thinking" && !entry.body) {
         addThinkingDuration(entry.durationMs);
         continue;
@@ -442,8 +565,8 @@ async function renderClaudeRecord(
       lastToolCallId = undefined;
     }
   };
-  const firstTextBlock = progress.length > 0 && Array.isArray(rawContent)
-    ? rawContent.findIndex((block: any) => typeof block?.text === "string" && block.text.trim()) : -1;
+  const firstTextBlock = (progress.length > 0 || advisorEvents.length > 0) && Array.isArray(rawContent)
+    ? rawContent.findIndex((block: any) => typeof block?.text === "string" && block.text.trim() && !isClaudeAdvisorBlock(block)) : -1;
   const toolBlockIndexes = Array.isArray(rawContent)
     ? rawContent.flatMap((block: any, index: number) => block?.type === "tool_use" ? [index] : []) : [];
 
@@ -451,7 +574,7 @@ async function renderClaudeRecord(
   const appendMessageThrough = (blockIndex: number): void => {
     if (!messagePending || firstTextBlock > blockIndex) return;
     messagePending = false;
-    appendProgressThrough(firstTextBlock);
+    appendAnnotationsThrough(firstTextBlock);
     const ctx = role !== "assistant" && (isBoilerplateUserMessage(text) || isClaudeCompactSummaryRecord(obj)) ? " (context)" : "";
     msgIndex += 1;
     messageLineMap.set(msgIndex, lines.length + 1);
@@ -465,7 +588,7 @@ async function renderClaudeRecord(
 
   for (const [toolCallIndex, toolCall] of parsed.toolCalls.entries()) {
     appendMessageThrough(toolBlockIndexes[toolCallIndex] ?? Number.POSITIVE_INFINITY);
-    appendProgressThrough(toolBlockIndexes[toolCallIndex] ?? Number.POSITIVE_INFINITY);
+    appendAnnotationsThrough(toolBlockIndexes[toolCallIndex] ?? Number.POSITIVE_INFINITY);
     const name = normalizeWhitespace(toolCall.name ?? "") || "tool_use";
     const callId = toolCall.callId;
     const args = formatJsonIfPossible(toolCall.argumentsText ?? "") ?? (toolCall.argumentsText ?? "");
@@ -487,7 +610,7 @@ async function renderClaudeRecord(
   }
 
   appendMessageThrough(Number.POSITIVE_INFINITY);
-  appendProgressThrough(Number.POSITIVE_INFINITY);
+  appendAnnotationsThrough(Number.POSITIVE_INFINITY);
 
   for (const toolResult of parsed.toolResults) {
     const callId = toolResult.callId;
@@ -510,6 +633,7 @@ async function renderClaudeRecord(
     lines.push("```");
     lines.push(``);
   }
+
 
   return { handled: true, msgIndex, lastToolCallId };
 }

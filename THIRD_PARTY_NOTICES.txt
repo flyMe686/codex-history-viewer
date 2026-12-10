@@ -1,4 +1,6 @@
 Codex History Viewer includes code from the third-party packages listed below.
+This inventory applies to Codex History Viewer 3.0.2. See SECURITY.md for the
+bundled Markdown, diagram-rendering, and decompression dependency versions.
 
 Package versions are intentionally omitted from this public notice. Resolved npm
 package versions are recorded in package-lock.json. Embedded components are also
@@ -11,25 +13,19 @@ Portable Zstandard runtime
 ===============================================================================
 
 Packages:
-  @hpcc-js/wasm-zstd
   Zstandard (embedded WebAssembly)
-  fzstd (embedded JavaScript loader dependency)
+  wasi-libc (linked into the WebAssembly module)
 Sources:
-  https://github.com/hpcc-systems/hpcc-js-wasm
-  https://github.com/facebook/zstd
-  https://github.com/101arrowz/fzstd
+  https://github.com/meta/zstd
+  https://github.com/WebAssembly/wasi-libc
 Licenses:
-  @hpcc-js/wasm-zstd: Apache-2.0
   Zstandard: BSD-3-Clause
-  fzstd: MIT
-
-fzstd copyright notice:
-  Copyright (c) 2020 Arjun Barrett
+  wasi-libc: Apache-2.0 with LLVM exceptions, Apache-2.0, and MIT
+  Doug Lea's dlmalloc within wasi-libc: CC0-1.0 / public domain
 
 The portable runtime is bundled into dist/vendor/zstd.cjs for compressed Codex
-history reading and import format conversion. The WebAssembly payload is included
-in the bundle. Its JavaScript loader uses fzstd to unpack the embedded WebAssembly
-payload. Full copyright notices and license texts for all three components are
+history reading and import format conversion. Build provenance is recorded in
+scripts/vendor/zstd/provenance.json. Full copyright notices and license texts are
 reproduced in resources/licenses/wasm-zstd.txt.
 
 ===============================================================================
@@ -715,3 +711,19 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+===============================================================================
+Host-provided SQLite and external integrations
+===============================================================================
+
+Antigravity history reading and the optional SQLite cache use the extension
+host's built-in Node.js module, node:sqlite. The editor or its remote extension
+host supplies SQLite. SQLite upstream releases its library code into the
+public domain.
+
+  https://nodejs.org/api/sqlite.html
+  https://sqlite.org/copyright.html
+
+Codex, Claude Code, and Antigravity extensions and CLI tools are supplied
+separately by their respective providers. Provider names identify the history
+formats and optional integrations supported by Codex History Viewer.

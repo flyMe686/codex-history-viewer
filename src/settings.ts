@@ -14,6 +14,7 @@ export type LongMessageFoldingMode = "off" | "auto" | "always";
 export type ChatOpenPosition = "top" | "lastMessage" | "latest";
 export type ChatPerformanceMode = "auto" | "normal" | "simplified";
 export type ChatTurnTimelineMode = "off" | "basic" | "live";
+export type ChatTurnQuotaWindow = "weekly" | "fiveHour" | "credits";
 export type ImageThumbnailSize = "small" | "medium" | "large";
 export type ResumeMethod = "extension" | "cli" | "both";
 
@@ -38,16 +39,19 @@ export interface CodexHistoryViewerConfig {
   sessionsRoot: string;
   codexArchivedSessionsRoot: string;
   claudeSessionsRoot: string;
+  antigravitySessionsRoots: readonly string[];
   enableCodexSource: boolean;
   enableCodexArchivedSessions: boolean;
   enableCodexCompressedSessions?: boolean;
   enableClaudeSource: boolean;
+  enableAntigravitySource: boolean;
   claudeNativeBookmarksEnabled?: boolean;
   branchNavigationEnabled: boolean;
   agentRunsEnabled: boolean;
   handoffEnabled: boolean;
   fileChangeHistoryExplorerContextMenuEnabled: boolean;
   webviewRestoreAfterReload: boolean;
+  enableSqliteCache?: boolean;
   previewOpenOnSelection: boolean;
   previewMaxMessages: number;
   previewTooltipMode: PreviewTooltipMode;
@@ -58,6 +62,7 @@ export interface CodexHistoryViewerConfig {
   resumeOpenTarget: "sidebar" | "panel";
   resumeCodexMethod: ResumeMethod;
   resumeClaudeMethod: ResumeMethod;
+  resumeAntigravityMethod: ResumeMethod;
   historyDateBasis: HistoryDateBasis;
   historyTitleSource: HistoryTitleSource;
   historyStartupMode: ViewStartupMode;
@@ -78,6 +83,7 @@ export interface CodexHistoryViewerConfig {
   assistantLongMessageFolding: LongMessageFoldingMode;
   stickyUserPrompt: boolean;
   chatTurnTimelineMode: ChatTurnTimelineMode;
+  chatTurnQuotaWindows: ChatTurnQuotaWindow[];
   timeGuideEnabled: boolean;
 }
 
@@ -96,15 +102,17 @@ function getDefaultClaudeSessionsRoot(): string {
 function parseEnabledSources(value: unknown): {
   enableCodexSource: boolean;
   enableClaudeSource: boolean;
+  enableAntigravitySource: boolean;
 } {
   const list = Array.isArray(value) ? value.map((v) => String(v ?? "").trim().toLowerCase()) : [];
   const enableCodexSource = list.includes("codex");
   const enableClaudeSource = list.includes("claude");
+  const enableAntigravitySource = list.includes("antigravity");
 
-  if (list.length === 0 || (!enableCodexSource && !enableClaudeSource)) {
-    return { enableCodexSource: true, enableClaudeSource: true };
+  if (list.length === 0 || (!enableCodexSource && !enableClaudeSource && !enableAntigravitySource)) {
+    return { enableCodexSource: true, enableClaudeSource: true, enableAntigravitySource: false };
   }
-  return { enableCodexSource, enableClaudeSource };
+  return { enableCodexSource, enableClaudeSource, enableAntigravitySource };
 }
 
 function parseLongMessageFoldingMode(value: unknown): LongMessageFoldingMode {
@@ -128,6 +136,17 @@ function parseChatTurnTimelineMode(value: unknown): ChatTurnTimelineMode {
   const normalized = String(value ?? "").trim().toLowerCase();
   if (normalized === "basic" || normalized === "live") return normalized;
   return "off";
+}
+
+function parseChatTurnQuotaWindows(value: unknown): ChatTurnQuotaWindow[] {
+  if (!Array.isArray(value) || value.length > 3) return [];
+  const selected = new Set<ChatTurnQuotaWindow>();
+  // Reject the whole selection rather than partially accepting malformed configuration.
+  for (const item of value) {
+    if ((item !== "weekly" && item !== "fiveHour" && item !== "credits") || selected.has(item)) return [];
+    selected.add(item);
+  }
+  return (["weekly", "fiveHour", "credits"] as const).filter((item) => selected.has(item));
 }
 
 function parseImageThumbnailSize(value: unknown): ImageThumbnailSize {
@@ -194,6 +213,11 @@ export function getConfig(): CodexHistoryViewerConfig {
     ""
   ).trim();
   const enabledSources = parseEnabledSources(cfg.get<unknown>("sources.enabled"));
+  const antigravityRootValue = cfg.get<unknown>("antigravity.sessionsRoot");
+  const antigravityRoot = typeof antigravityRootValue === "string" ? antigravityRootValue.trim() : "";
+  const antigravitySessionsRoots = antigravityRoot
+    ? [antigravityRoot]
+    : ["antigravity", "antigravity-cli", "antigravity-ide"].map(name => path.join(os.homedir(), ".gemini", name));
   const resumeOpenTargetRaw = (cfg.get<string>("resume.openTarget") ?? "sidebar").trim().toLowerCase();
   const resumeOpenTarget: "sidebar" | "panel" = resumeOpenTargetRaw === "panel" ? "panel" : "sidebar";
   const resumeCodexMethod = parseResumeMethod(cfg.get<unknown>("resume.codexMethod"));
@@ -233,10 +257,12 @@ export function getConfig(): CodexHistoryViewerConfig {
         ? codexArchivedSessionsRootRaw
         : getDefaultCodexArchivedSessionsRoot(sessionsRoot),
     claudeSessionsRoot: claudeSessionsRootRaw.length > 0 ? claudeSessionsRootRaw : getDefaultClaudeSessionsRoot(),
+    antigravitySessionsRoots,
     enableCodexSource: enabledSources.enableCodexSource,
     enableCodexArchivedSessions: enabledSources.enableCodexSource && codexArchivedSessionsEnabledSetting,
     enableCodexCompressedSessions: enabledSources.enableCodexSource && cfg.get<boolean>("codex.compressedSessions.enabled") === true,
     enableClaudeSource: enabledSources.enableClaudeSource,
+    enableAntigravitySource: enabledSources.enableAntigravitySource,
     claudeNativeBookmarksEnabled: cfg.get<boolean>("claude.nativeBookmarks.enabled") === true,
     branchNavigationEnabled: cfg.get<boolean>("branchNavigation.enabled") ?? false,
     agentRunsEnabled: cfg.get<boolean>("agentRuns.enabled") ?? false,
@@ -244,6 +270,7 @@ export function getConfig(): CodexHistoryViewerConfig {
     fileChangeHistoryExplorerContextMenuEnabled:
       cfg.get<boolean>("fileChangeHistory.explorerContextMenu.enabled") ?? false,
     webviewRestoreAfterReload: cfg.get<boolean>("webview.restoreAfterReload") ?? false,
+    enableSqliteCache: cfg.get<unknown>("cache.sqlite.enabled") === true,
     previewOpenOnSelection: cfg.get<boolean>("preview.openOnSelection") ?? true,
     previewMaxMessages: parseBoundedNumber(cfg.get<number>("preview.maxMessages"), 6, 1, 50),
     previewTooltipMode: parsePreviewTooltipMode(cfg.get<string>("preview.tooltipMode") ?? "full"),
@@ -256,6 +283,7 @@ export function getConfig(): CodexHistoryViewerConfig {
     resumeOpenTarget,
     resumeCodexMethod,
     resumeClaudeMethod,
+    resumeAntigravityMethod: parseResumeMethod(cfg.get<unknown>("resume.antigravityMethod")),
     historyDateBasis,
     historyTitleSource,
     historyStartupMode: parseViewStartupMode(cfg.get<unknown>("history.startupMode")),
@@ -279,6 +307,7 @@ export function getConfig(): CodexHistoryViewerConfig {
     assistantLongMessageFolding,
     stickyUserPrompt: cfg.get<boolean>("chat.stickyUserPrompt") ?? true,
     chatTurnTimelineMode: parseChatTurnTimelineMode(cfg.get<string>("chat.turnTimeline.mode") ?? "off"),
+    chatTurnQuotaWindows: parseChatTurnQuotaWindows(cfg.get<unknown>("chat.turnQuota.windows")),
     timeGuideEnabled: cfg.get<boolean>("ui.timeGuide.enabled") ?? false,
   };
 }

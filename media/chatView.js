@@ -62,6 +62,7 @@
   const MAX_CODE_COMMENT_BODY_LENGTH = 20000;
   const MAX_CROSS_SESSION_MESSAGE_CHARS = 64000;
   const MAX_SHIKI_DIFF_CHARACTERS = 200000;
+  const PATCH_GROUP_FILE_PREVIEW_COUNT = 3;
   const MAX_PAGE_SEARCH_HISTORY_CANDIDATES = 20;
   const MAX_BRANCH_OVERLAY_CARDS = 200;
   const MAX_BRANCH_CONTROL_CHOICES = 20;
@@ -404,6 +405,7 @@
   let assistantLongMessageFolding = "off";
   let stickyUserPromptEnabled = true;
   let turnTimelineMode = "off";
+  let turnQuotaWindows = [];
   let imageSettings = { thumbnailSize: "medium" };
   let isClaudeAgent = false;
   let panelKind = "session";
@@ -434,8 +436,29 @@
   let messageNavMap = new Map();
   let patchGroupNavMap = new Map();
   let currentTurnSummaryById = new Map();
+  let currentTurnQuotaById = new Map();
+  let turnQuotaDescriptionSequence = 0;
+  const turnQuotaTooltipState = {
+    bindings: new WeakMap(),
+    element: null,
+    activeBinding: null,
+    hoveredBinding: null,
+    focusedBinding: null,
+    pointerWithin: false,
+    showTimer: 0,
+    closeTimer: 0,
+    positionFrame: 0,
+    listening: false,
+  };
   let expandedMessageIndexes = new Set();
   let expandedClaudeProgressIds = new Set();
+  let expandedClaudeVoiceCallIds = new Set();
+  let claudeVoiceCallSessionKey = "";
+  let expandedAntigravityProgressIds = new Set();
+  let expandedAntigravityEditRecords = new Set();
+  let expandedAntigravityTurnFiles = new Set();
+  let expandedAntigravityDiffs = new Set();
+  let antigravityProgressSessionKey = "";
   let expandedStickyUserKeys = new Set();
   let collapsedTurnIds = new Set();
   let pageSearchTemporaryTurnExpansionActive = false;
@@ -511,6 +534,17 @@
   let agentRunsTreeNeedsInitialReveal = true;
   let agentRunsTreeRenderFrame = 0;
   let agentRunsTreeFocusNodeId = "";
+  let agentRunsPageRequestId = 0;
+  let agentRunsPagePending = null;
+  let agentRunsPageTimeout = 0;
+  let agentRunsBufferedPageRevision = -1;
+  let agentRunsResumePageOnOpen = false;
+  let agentRunsPinRevisions = new Map();
+  let agentRunsPresentationRevisions = new Map();
+  let agentRunsBufferedPins = new Map();
+  let agentRunsBufferedPresentations = new Map();
+  let agentRunsRestoreAnchor = null;
+  let agentRunsNextPageFocusId = "";
   let mermaidPaneModel = null;
   let mermaidPaneReturnFocus = null;
   let mermaidPaneWidth = null;
@@ -594,6 +628,13 @@
   let webviewState = typeof vscode.getState === "function" ? vscode.getState() || {} : {};
   expandedClaudeProgressIds = new Set(Array.isArray(webviewState.claudeProgressExpanded)
     ? webviewState.claudeProgressExpanded.filter((id) => normalizeClaudeProgressId(id)).slice(0, 1000) : []);
+  claudeVoiceCallSessionKey = typeof webviewState.claudeVoiceCallSessionKey === "string" ? webviewState.claudeVoiceCallSessionKey.slice(0, 32768) : "";
+  expandedClaudeVoiceCallIds = new Set(Array.isArray(webviewState.claudeVoiceCallExpanded)
+    ? webviewState.claudeVoiceCallExpanded.filter(id => normalizeClaudeVoiceCallId(id)).slice(0, 1000) : []);
+  antigravityProgressSessionKey = typeof webviewState.antigravityProgressSessionKey === "string"
+    ? webviewState.antigravityProgressSessionKey.slice(0, 32768) : "";
+  expandedAntigravityProgressIds = new Set(Array.isArray(webviewState.antigravityProgressExpanded)
+    ? webviewState.antigravityProgressExpanded.filter(id => normalizeAntigravityProgressId(id)).slice(0, 1000) : []);
   branchOverlayOpen = webviewState && webviewState.branchOverlayOpen === true;
   branchOverlayWidth = normalizeBranchOverlayWidth(webviewState.branchOverlayWidth);
   branchTreeScale = normalizeBranchTreeScale(webviewState.branchTreeScale);
@@ -654,6 +695,7 @@
     scrollRootEl.addEventListener("mousedown", handleStickyUserPointerScrollIntent, { passive: true });
   }
   window.addEventListener("blur", () => {
+    hideTurnQuotaTooltip();
     cancelBranchOverlayResize(true);
     cancelAgentRunsOverlayResize(true);
     cancelMermaidPaneResize(true);
@@ -804,7 +846,8 @@
     });
   }
 
-  btnToggleDetails.addEventListener("click", () => {
+  btnToggleDetails.addEventListener("click", toggleDetails);
+  function toggleDetails() {
     const nextShowDetails = !showDetails;
     const anchor = captureTimelineScrollAnchor();
     const expectsSessionData = nextShowDetails ? !detailsLoaded : true;
@@ -826,7 +869,7 @@
     else requestReload({ includeDetails: false, preserveUiState: true, restoreByCard: true });
     render();
     restorePendingDetailScrollAnchorAfterRender({ clear: !expectsSessionData });
-  });
+  }
   if (btnPathMode instanceof HTMLElement) {
     btnPathMode.addEventListener("click", () => {
       if (!pathModeEnabled) return;
@@ -1022,6 +1065,26 @@
 
   window.addEventListener("message", (event) => {
     const msg = localization.receive(event.data);
+    if (msg.type === "nativeSourceUnavailable") {
+      i18n = msg.i18n || i18n;
+      let notice = document.getElementById("nativeSourceUnavailable");
+      if (!notice) {
+        notice = document.createElement("div");
+        notice.id = "nativeSourceUnavailable";
+        notice.className = "nativeSourceUnavailable";
+        notice.setAttribute("role", "status");
+        timelineEl?.before(notice);
+      }
+      notice.replaceChildren();
+      const label = document.createElement("p");
+      label.textContent = i18n.nativeSourceUnavailable || localization.defaults.nativeSourceUnavailable;
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = i18n.reload || localization.defaults.reload;
+      retry.addEventListener("click", () => vscode.postMessage({ type: "retryNativeSource" }));
+      notice.append(label, retry);
+      return;
+    }
     if (msg.type === "viewState") {
       const revision = Number(msg.revision);
       if (Number.isSafeInteger(revision) && revision >= 0) {
@@ -1052,6 +1115,14 @@
     }
     if (msg.type === "setCodexAgentRunsState") {
       handleCodexAgentRunsStateMessage(msg);
+      return;
+    }
+    if (msg.type === "codexAgentRunsPage") {
+      handleAgentRunsPageMessage(msg);
+      return;
+    }
+    if (msg.type === "codexAgentRunsPresentationStates") {
+      handleAgentRunsPresentationMessage(msg);
       return;
     }
     if (msg.type === "setCodexAgentRunPinState") {
@@ -1257,6 +1328,7 @@
       return;
     }
     if (msg.type === "sessionData") {
+      document.getElementById("nativeSourceUnavailable")?.remove();
       const incomingModelFingerprint = normalizeChatRenderFingerprint(msg.modelFingerprint);
       const reusesCurrentModel = msg.reuseCurrentModel === true;
       const currentModelUnavailable =
@@ -1333,6 +1405,7 @@
         }
         agentRunsState = "disabled";
         agentRunsModel = null;
+        resetAgentRunsPaging();
         agentRunsPendingPins = new Map();
         agentRunsPinRevision = 0;
         resetSessionScopedUiState();
@@ -1379,6 +1452,8 @@
       timeGuideEnabled = msg.timeGuideEnabled === true;
       stickyUserPromptEnabled = msg.stickyUserPrompt !== false;
       turnTimelineMode = normalizeTurnTimelineMode(msg.turnTimelineMode);
+      turnQuotaWindows = normalizeTurnQuotaWindows(msg.turnQuotaWindows);
+      if (turnQuotaWindows.length === 0) hideTurnQuotaTooltip();
       syncTurnTimelineModeClass();
       configuredPerformanceMode = normalizePerformanceMode(msg.chatPerformanceMode);
       performanceStats = normalizePerformanceStats(msg.performanceStats);
@@ -1432,6 +1507,30 @@
       expandedMessageIndexes = shouldPreserveUiState ? prevExpandedMessageIndexes : new Set();
       const validProgressIds = new Set(model.items.filter((item) => item.type === "claudeProgress").map((item) => item.progressId));
       expandedClaudeProgressIds = new Set([...expandedClaudeProgressIds].filter((id) => validProgressIds.has(id)));
+      const voiceSessionKey = model?.meta?.historySource === "claude" ? String(model.identityKey || model.fsPath || "").slice(0, 32768) : "";
+      if (voiceSessionKey !== claudeVoiceCallSessionKey) expandedClaudeVoiceCallIds = new Set();
+      claudeVoiceCallSessionKey = voiceSessionKey;
+      if (isRestore && voiceSessionKey && webviewState.claudeVoiceCallSessionKey === voiceSessionKey && Array.isArray(webviewState.claudeVoiceCallExpanded)) {
+        expandedClaudeVoiceCallIds = new Set(webviewState.claudeVoiceCallExpanded.filter(id => normalizeClaudeVoiceCallId(id)).slice(0, 1000));
+      }
+      const voiceIds = new Set(model.items.filter(item => item.type === "claudeVoiceCall").map(item => item.voiceCallId));
+      expandedClaudeVoiceCallIds = new Set([...expandedClaudeVoiceCallIds].filter(id => voiceIds.has(id)));
+      const nativeSessionKey = model?.meta?.historySource === "antigravity" ? String(model.identityKey || model.fsPath || "").slice(0, 32768) : "";
+      if (nativeSessionKey !== antigravityProgressSessionKey) {
+        expandedAntigravityProgressIds = new Set();
+        expandedAntigravityEditRecords = new Set();
+        expandedAntigravityTurnFiles = new Set();
+        expandedAntigravityDiffs = new Set();
+      }
+      if (isRestore && nativeSessionKey && webviewState.antigravityProgressSessionKey === nativeSessionKey && Array.isArray(webviewState.antigravityEditRecordsExpanded)) {
+        expandedAntigravityEditRecords = new Set(webviewState.antigravityEditRecordsExpanded.filter(id => typeof id === "string" && /^ag-turn-[a-f0-9]{32}$/.test(id)).slice(0, 1000));
+      }
+      antigravityProgressSessionKey = nativeSessionKey;
+      if (isRestore && nativeSessionKey && webviewState.antigravityProgressSessionKey === nativeSessionKey && Array.isArray(webviewState.antigravityProgressExpanded)) {
+        expandedAntigravityProgressIds = new Set(webviewState.antigravityProgressExpanded.filter(id => normalizeAntigravityProgressId(id)).slice(0, 1000));
+      }
+      const nativeProgressIds = new Set(model.items.filter(item => item.type === "antigravityProgress").map(item => item.progressId));
+      expandedAntigravityProgressIds = new Set([...expandedAntigravityProgressIds].filter(id => nativeProgressIds.has(id)));
       expandedStickyUserKeys = shouldPreserveUiState ? prevExpandedStickyUserKeys : new Set();
       collapsedTurnIds = shouldPreserveUiState && isTurnTimelineEnabled() ? prevCollapsedTurnIds : new Set();
       if (!reusedSessionDataRender) {
@@ -1495,7 +1594,7 @@
       const applyPendingPageSearchSeed = () => {
         if (pageSearchSeedApplied || !pageSearchSeed) return;
         pageSearchSeedApplied = true;
-        if (pageSearchSeed.preferredProgressId) revealClaudeProgress(pageSearchSeed.preferredProgressId);
+        if (pageSearchSeed.preferredProgressId) revealSourceProgress(pageSearchSeed.preferredProgressId);
         if (pageSearchSeed.preferredInputId) revealClaudeQueuedInput(pageSearchSeed.preferredInputId);
         if (pageSearchSeed.autoOpen === false && !isPageSearchOpen()) {
           pendingPageSearchSeed = pageSearchSeed;
@@ -1579,6 +1678,12 @@
     if (msg.type === "i18n") {
       const restoreFocus = localization.captureFocus();
       i18n = msg.i18n || {};
+      const nativeNotice = document.getElementById("nativeSourceUnavailable");
+      if (nativeNotice) {
+        const label = nativeNotice.querySelector("p"), retry = nativeNotice.querySelector("button");
+        if (label) label.textContent = i18n.nativeSourceUnavailable || localization.defaults.nativeSourceUnavailable;
+        if (retry) retry.textContent = i18n.reload || localization.defaults.reload;
+      }
       dateTime = msg.dateTime || dateTime || {};
       debugLoggingEnabled = msg.debugLoggingEnabled === true;
       chatOpenPosition = normalizeChatOpenPosition(msg.chatOpenPosition);
@@ -1586,6 +1691,8 @@
       timeGuideEnabled = msg.timeGuideEnabled === true;
       stickyUserPromptEnabled = msg.stickyUserPrompt !== false;
       turnTimelineMode = normalizeTurnTimelineMode(msg.turnTimelineMode);
+      turnQuotaWindows = normalizeTurnQuotaWindows(msg.turnQuotaWindows);
+      if (turnQuotaWindows.length === 0) hideTurnQuotaTooltip();
       syncTurnTimelineModeClass();
       configuredPerformanceMode = normalizePerformanceMode(msg.chatPerformanceMode);
       if (!isTurnTimelineEnabled()) clearTurnTimelineInteractiveState();
@@ -1713,7 +1820,7 @@
 
   vscode.postMessage({
     type: "ready",
-    capabilities: { sessionModelReuse: 1, stableViewLayout: 1 },
+    capabilities: { sessionModelReuse: 1, stableViewLayout: 1, agentRunsPaging: true },
     detailMode:
       webviewState && webviewState.restore && webviewState.restore.detailMode === "full" ? "full" : "summary",
   });
@@ -1738,6 +1845,16 @@
 
   function isTurnTimelineEnabled() {
     return turnTimelineMode === "basic" || turnTimelineMode === "live";
+  }
+
+  function normalizeTurnQuotaWindows(value) {
+    if (!Array.isArray(value) || value.length > 3) return [];
+    const selected = new Set();
+    for (const window of value) {
+      if ((window !== "weekly" && window !== "fiveHour" && window !== "credits") || selected.has(window)) return [];
+      selected.add(window);
+    }
+    return ["weekly", "fiveHour", "credits"].filter((window) => selected.has(window));
   }
 
   function isTurnTimelineLive() {
@@ -1769,12 +1886,13 @@
     if (!value || typeof value !== "object") return "";
     const fsPath = typeof value.fsPath === "string" ? value.fsPath.slice(0, 4096) : "";
     const meta = value.meta && typeof value.meta === "object" ? value.meta : null;
-    const historySource = meta && (meta.historySource === "codex" || meta.historySource === "claude")
+    const historySource = meta && (meta.historySource === "codex" || meta.historySource === "claude" || meta.historySource === "antigravity")
       ? meta.historySource
       : "";
     const rawId = meta && typeof meta.id === "string" ? meta.id.trim() : "";
     const id = rawId.slice(0, 512);
     if (historySource === "claude" && fsPath) return "path:claude:" + fsPath;
+    if (historySource === "antigravity" && fsPath) return "path:antigravity:" + fsPath;
     if (historySource && id) return "id:" + historySource + ":" + id;
     if (historySource && fsPath) return "path:" + historySource + ":" + fsPath;
     return fsPath ? "path:" + fsPath : "";
@@ -1799,6 +1917,7 @@
         assistantLongMessageFolding,
         stickyUserPromptEnabled,
         turnTimelineMode,
+        turnQuotaWindows,
         timeGuideEnabled,
         imageSettings,
         effectivePerformanceMode,
@@ -1847,6 +1966,7 @@
       "archived",
       "invalidSessionId",
       "workspaceUntrusted",
+      "rootUnverified",
       "unknown",
     ]);
     if (typeof value.available !== "boolean" || !reasons.has(value.reason)) return null;
@@ -1883,11 +2003,13 @@
     const revision = Number(value.revision);
     const codex = normalizeResumeTargetSnapshot(value.codex);
     const claude = normalizeResumeTargetSnapshot(value.claude);
-    if (!Number.isSafeInteger(revision) || revision <= 0 || !codex || !claude) return null;
+    const antigravity = value.antigravity === undefined ? undefined : normalizeResumeTargetSnapshot(value.antigravity);
+    if (!Number.isSafeInteger(revision) || revision <= 0 || !codex || !claude || antigravity === null) return null;
     return {
       revision,
       codex,
       claude,
+      antigravity,
     };
   }
 
@@ -1990,7 +2112,7 @@
 
   function getCurrentResumeSource() {
     const source = model?.meta?.historySource;
-    return source === "codex" || source === "claude" ? source : null;
+    return source === "codex" || source === "claude" || source === "antigravity" ? source : null;
   }
 
   function buildResumeToolbarPresentationKey() {
@@ -2006,6 +2128,7 @@
           ? {
               codex: resumeSnapshot.codex,
               claude: resumeSnapshot.claude,
+              antigravity: resumeSnapshot.antigravity,
             }
           : null,
       });
@@ -2017,6 +2140,9 @@
 
   function getResumeMethodPresentation(source, method) {
     const extension = method === "extension";
+    if (source === "antigravity") return extension
+      ? { label: getRequiredResumeUiText(i18n.resumeInAntigravity), tooltip: getRequiredResumeUiText(i18n.resumeInAntigravityTooltip), icon: RESUME_ICON_SVG }
+      : { label: getRequiredResumeUiText(i18n.prepareAntigravityCliResume), tooltip: getRequiredResumeUiText(i18n.prepareAntigravityCliResumeTooltip), icon: TERMINAL_ICON_SVG };
     if (source === "claude") {
       return extension
         ? {
@@ -2050,10 +2176,12 @@
     if (action?.reason === "workspaceUntrusted" && method === "cli") {
       return getRequiredResumeUiText(i18n.cliWorkspaceUntrustedTooltip);
     }
+    if (source === "antigravity" && action?.reason === "rootUnverified") return getRequiredResumeUiText(method === "cli" ? i18n.antigravityCliNamespaceTooltip : i18n.antigravityExtensionNamespaceTooltip);
     if (action?.reason === "invalidSessionId") {
       if (method === "cli") {
         return getRequiredResumeUiText(i18n.cliInvalidSessionTooltip);
       }
+      if (source === "antigravity") return getRequiredResumeUiText(i18n.resumeUnavailableForSessionTooltip);
       return source === "claude"
         ? getRequiredResumeUiText(i18n.claudeExtensionInvalidSessionTooltip)
         : getRequiredResumeUiText(i18n.codexExtensionInvalidSessionTooltip);
@@ -2247,7 +2375,7 @@
 
   function invokeResumeMethod(source, target, method) {
     if (
-      (source !== "codex" && source !== "claude") ||
+      (source !== "codex" && source !== "claude" && source !== "antigravity") ||
       !target ||
       (method !== "extension" && method !== "cli") ||
       (source === "codex" && Boolean(rolloutNoticeToken)) ||
@@ -3147,6 +3275,7 @@
     }
     const occurrences = Array.isArray(choice?.occurrences) ? choice.occurrences : [];
     if (occurrences.length === 0) return;
+    hideTurnQuotaTooltip();
     closeBranchChoicePreview();
     const hasMultipleOccurrences = choice.occurrenceCount > 1 || occurrences.length > 1;
     const actionLabel = hasMultipleOccurrences
@@ -3323,7 +3452,343 @@
     }
   }
 
+  function isAgentRunsRevision(value) {
+    return Number.isSafeInteger(value) && value >= 0;
+  }
+
+  function strictAgentRunsToken(value) {
+    return typeof value === "string" && normalizeAgentRunToken(value) === value ? value : "";
+  }
+
+  function normalizeAgentRunsV2Nodes(rawNodes) {
+    if (!Array.isArray(rawNodes) || rawNodes.length > MAX_AGENT_RUN_NODES) return null;
+    const nodes = [];
+    const stringFields = { title: 320, taskLabel: 160, agentRole: 120, started: 80, lastActivity: 80 };
+    const booleanFields = ["titleIsCustom", "isCurrent", "isSubagent", "unavailableParent", "isPinned", "isBookmarked", "hasTags", "hasNote"];
+    for (const raw of rawNodes) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const id = strictAgentRunsToken(raw.id);
+      if (!id || !isAgentRunsRevision(raw.orderIndex) || !isAgentRunsRevision(raw.directChildCount)) return null;
+      const node = { id, orderIndex: raw.orderIndex, directChildCount: raw.directChildCount };
+      for (const field of ["parentId", "navigationTarget", "actionTarget"]) {
+        if (raw[field] !== undefined && raw[field] !== "" && !strictAgentRunsToken(raw[field])) return null;
+        node[field] = raw[field] || "";
+      }
+      for (const [field, max] of Object.entries(stringFields)) {
+        const value = raw[field];
+        if (typeof value !== "string" || value.length > max || /[\u0000-\u001f\u007f]/u.test(value)) return null;
+        node[field] = value;
+      }
+      for (const field of booleanFields) {
+        if (typeof raw[field] !== "boolean") return null;
+        node[field] = raw[field];
+      }
+      if ((node.isCurrent || node.unavailableParent) && node.navigationTarget) return null;
+      if (node.unavailableParent && (node.actionTarget || node.isCurrent)) return null;
+      nodes.push(node);
+    }
+    return nodes;
+  }
+
+  // Validate the complete union before committing a page, including formerly pending edges.
+  function validateAgentRunsV2Union(nodes, totalNodeCount, omittedCount) {
+    if (!isAgentRunsRevision(totalNodeCount) || !isAgentRunsRevision(omittedCount) ||
+      totalNodeCount < nodes.length || omittedCount !== totalNodeCount - nodes.length) return false;
+    const byId = new Map();
+    const orders = new Set();
+    const targets = new Set();
+    let currentCount = 0;
+    for (const node of nodes) {
+      if (byId.has(node.id) || orders.has(node.orderIndex) || node.orderIndex >= totalNodeCount) return false;
+      byId.set(node.id, node);
+      orders.add(node.orderIndex);
+      if (node.isCurrent) currentCount += 1;
+      for (const target of [node.navigationTarget, node.actionTarget]) {
+        if (!target) continue;
+        if (targets.has(target)) return false;
+        targets.add(target);
+      }
+    }
+    if (currentCount !== 1) return false;
+    const color = new Map();
+    for (const node of nodes) {
+      if (color.get(node.id) === 2) continue;
+      const path = [];
+      let cursor = node;
+      while (cursor && !color.has(cursor.id)) {
+        color.set(cursor.id, 1);
+        path.push(cursor.id);
+        if (cursor.parentId && !byId.has(cursor.parentId) && omittedCount === 0) return false;
+        cursor = byId.get(cursor.parentId);
+      }
+      if (cursor && color.get(cursor.id) === 1) return false;
+      for (const id of path) color.set(id, 2);
+    }
+    return true;
+  }
+
+  function normalizeAgentRunsV2Model(raw) {
+    if (!raw || typeof raw !== "object" || raw.pageRevision !== 0 ||
+      !isAgentRunsRevision(raw.sessionCount) || !isAgentRunsRevision(raw.agentCount) ||
+      !isAgentRunsRevision(raw.pinRevision) || !isAgentRunsRevision(raw.presentationRevision)) return null;
+    const nodes = normalizeAgentRunsV2Nodes(raw.nodes);
+    if (!nodes || !hasAgentRunsPageChildBounds(nodes) || !validateAgentRunsV2Union(nodes, raw.totalNodeCount, raw.omittedCount) ||
+      raw.agentCount > raw.sessionCount || raw.sessionCount > raw.totalNodeCount) return null;
+    const continuationToken = raw.omittedCount > 0 ? strictAgentRunsToken(raw.continuationToken) : "";
+    if ((raw.omittedCount > 0 && !continuationToken) || (raw.omittedCount === 0 && raw.continuationToken)) return null;
+    return { protocolVersion: 2, nodes, totalNodeCount: raw.totalNodeCount, sessionCount: raw.sessionCount,
+      agentCount: raw.agentCount, omittedCount: raw.omittedCount, relationPartial: raw.relationPartial === true,
+      pageRevision: 0, continuationToken, pinRevision: raw.pinRevision, presentationRevision: raw.presentationRevision };
+  }
+
+  function hasAgentRunsPageChildBounds(nodes) {
+    const perParent = new Map();
+    for (const node of nodes) {
+      if (!node.parentId) continue;
+      const count = (perParent.get(node.parentId) || 0) + 1;
+      if (count > MAX_AGENT_RUN_CHILDREN) return false;
+      perParent.set(node.parentId, count);
+    }
+    return true;
+  }
+
+  function stopAgentRunsPageRequest() {
+    if (agentRunsPageTimeout) clearTimeout(agentRunsPageTimeout);
+    agentRunsPageTimeout = 0;
+    agentRunsPagePending = null;
+  }
+
+  function resetAgentRunsPaging() {
+    stopAgentRunsPageRequest();
+    agentRunsBufferedPageRevision = -1;
+    agentRunsResumePageOnOpen = false;
+    agentRunsPinRevisions = new Map();
+    agentRunsPresentationRevisions = new Map();
+    agentRunsBufferedPins = new Map();
+    agentRunsBufferedPresentations = new Map();
+    agentRunsRestoreAnchor = null;
+    agentRunsNextPageFocusId = "";
+  }
+
+  function handleAgentRunsV2StateMessage(msg) {
+    if (!isAgentRunsRevision(msg.generation) || msg.generation < agentRunsGeneration) return;
+    if (msg.state !== "ready") {
+      resetAgentRunsPaging();
+      handleCodexAgentRunsStateMessage({ ...msg, version: 1 });
+      return;
+    }
+    const next = normalizeAgentRunsV2Model(msg.model);
+    if (!next) return;
+    const sameGeneration = msg.generation === agentRunsGeneration && agentRunsModel?.protocolVersion === 2;
+    if (sameGeneration && agentRunsModel.pageRevision > 0) return;
+    if (sameGeneration) {
+      if (next.totalNodeCount !== agentRunsModel.totalNodeCount || next.nodes.length !== agentRunsModel.nodes.length) return;
+      const previousById = new Map(agentRunsModel.nodes.map((node) => [node.id, node]));
+      for (const node of next.nodes) {
+        const previous = previousById.get(node.id);
+        if (!previous || ["parentId", "orderIndex", "navigationTarget", "actionTarget", "isCurrent", "isSubagent", "unavailableParent"]
+          .some((field) => node[field] !== previous[field])) return;
+        if (agentRunsPinRevisions.get(node.actionTarget) === next.pinRevision && previous.isPinned !== node.isPinned) return;
+        if (agentRunsPresentationRevisions.get(node.id) === next.presentationRevision &&
+          JSON.stringify(readAgentRunsPresentation(previous)) !== JSON.stringify(readAgentRunsPresentation(node))) return;
+      }
+    }
+    if (!sameGeneration) {
+      resetAgentRunsPaging();
+      agentRunsPendingPins = new Map();
+    }
+    for (const node of next.nodes) {
+      const previous = sameGeneration ? agentRunsModel.nodes.find((entry) => entry.id === node.id) : null;
+      if (previous && (agentRunsPinRevisions.get(node.actionTarget) ?? -1) > next.pinRevision) node.isPinned = previous.isPinned;
+      else if (node.actionTarget) agentRunsPinRevisions.set(node.actionTarget, next.pinRevision);
+      if (previous && (agentRunsPresentationRevisions.get(node.id) ?? -1) > next.presentationRevision) {
+        Object.assign(node, readAgentRunsPresentation(previous));
+      } else agentRunsPresentationRevisions.set(node.id, next.presentationRevision);
+    }
+    agentRunsGeneration = msg.generation;
+    agentRunsState = "ready";
+    agentRunsModel = next;
+    agentRunsPinRevision = next.pinRevision;
+    for (const revision of agentRunsPinRevisions.values()) agentRunsPinRevision = Math.max(agentRunsPinRevision, revision);
+    if (msg.i18n && typeof msg.i18n === "object") i18n = msg.i18n;
+    updateToolbar();
+    if (agentRunsOverlayOpen) renderAgentRunsOverlay();
+  }
+
+  function requestAgentRunsMore() {
+    if (agentRunsModel?.protocolVersion !== 2 || agentRunsPagePending || !agentRunsModel.continuationToken) return;
+    agentRunsResumePageOnOpen = false;
+    const pending = { generation: agentRunsGeneration, pageRevision: agentRunsModel.pageRevision,
+      continuationToken: agentRunsModel.continuationToken, requestId: ++agentRunsPageRequestId };
+    agentRunsPagePending = pending;
+    agentRunsBufferedPageRevision = pending.pageRevision + 1;
+    agentRunsPageTimeout = setTimeout(() => {
+      if (agentRunsPagePending !== pending) return;
+      stopAgentRunsPageRequest();
+      if (agentRunsOverlayOpen) renderAgentRunsOverlay();
+      showToast(getSafeUiText(i18n.agentRunsReadMoreFailed, localization.defaults.agentRunsReadMoreFailed));
+    }, 15000);
+    vscode.postMessage({ type: "requestAgentRunsMore", version: 2, ...pending });
+    if (agentRunsOverlayOpen) renderAgentRunsOverlay();
+  }
+
+  function captureAgentRunsViewportAnchor() {
+    const viewport = agentRunsOverlayRootEl?.querySelector(".agentRunsTreeViewport");
+    if (!(viewport instanceof HTMLElement)) return null;
+    const top = viewport.getBoundingClientRect().top;
+    for (const card of viewport.querySelectorAll(".agentRunsTreeNode:not(.omitted)")) {
+      const rect = card.getBoundingClientRect();
+      if (rect.bottom > top) return { id: card.dataset.agentRunsNodeId, offset: rect.top - top };
+    }
+    return null;
+  }
+
+  function handleAgentRunsPageMessage(msg) {
+    const pending = agentRunsPagePending;
+    const current = agentRunsModel;
+    if (msg.version !== 2 || !pending || current?.protocolVersion !== 2 ||
+      msg.generation !== agentRunsGeneration || msg.generation !== pending.generation ||
+      msg.requestId !== pending.requestId || msg.basePageRevision !== pending.pageRevision ||
+      current.pageRevision !== pending.pageRevision) return;
+    if (msg.ok === false) {
+      stopAgentRunsPageRequest();
+      if (agentRunsOverlayOpen) renderAgentRunsOverlay();
+      showToast(getSafeUiText(i18n.agentRunsReadMoreFailed, localization.defaults.agentRunsReadMoreFailed));
+      return;
+    }
+    const nodes = normalizeAgentRunsV2Nodes(msg.nodes);
+    const union = nodes ? [...current.nodes, ...nodes] : [];
+    const nextToken = msg.omittedCount > 0 ? strictAgentRunsToken(msg.continuationToken) : "";
+    if (!nodes || nodes.length === 0 || msg.pageRevision !== current.pageRevision + 1 ||
+      !isAgentRunsRevision(msg.pinRevision) || !isAgentRunsRevision(msg.presentationRevision) ||
+      !hasAgentRunsPageChildBounds(nodes) ||
+      !validateAgentRunsV2Union(union, current.totalNodeCount, msg.omittedCount) ||
+      (msg.omittedCount > 0 && !nextToken) || (msg.omittedCount === 0 && msg.continuationToken)) return;
+    const pinRevisions = new Map(agentRunsPinRevisions);
+    const presentationRevisions = new Map(agentRunsPresentationRevisions);
+    for (const node of nodes) {
+      const pin = agentRunsBufferedPins.get(node.actionTarget);
+      if (pin && pin.revision === msg.pinRevision && pin.isPinned !== node.isPinned) return;
+      if (pin && pin.revision > msg.pinRevision) node.isPinned = pin.isPinned;
+      if (node.actionTarget) pinRevisions.set(node.actionTarget, Math.max(msg.pinRevision, pin?.revision ?? 0));
+      const presentation = agentRunsBufferedPresentations.get(node.id);
+      if (presentation && presentation.revision === msg.presentationRevision &&
+        JSON.stringify(presentation.fields) !== JSON.stringify(readAgentRunsPresentation(node))) return;
+      if (presentation && presentation.revision > msg.presentationRevision) Object.assign(node, presentation.fields);
+      presentationRevisions.set(node.id, Math.max(msg.presentationRevision, presentation?.revision ?? 0));
+    }
+    agentRunsRestoreAnchor = captureAgentRunsViewportAnchor();
+    if (agentRunsOverlayOpen && getSessionOverlayFocusKey(agentRunsOverlayRootEl) === "agent:more") {
+      agentRunsNextPageFocusId = nodes.slice().sort((a, b) => a.orderIndex - b.orderIndex)[0].id;
+    }
+    agentRunsModel = { ...current, nodes: union, pageRevision: msg.pageRevision,
+      omittedCount: msg.omittedCount, continuationToken: nextToken,
+      pinRevision: Math.max(current.pinRevision, msg.pinRevision),
+      presentationRevision: Math.max(current.presentationRevision, msg.presentationRevision) };
+    agentRunsPinRevisions = pinRevisions;
+    agentRunsPresentationRevisions = presentationRevisions;
+    agentRunsPinRevision = Math.max(agentRunsPinRevision, msg.pinRevision);
+    agentRunsBufferedPins.clear();
+    agentRunsBufferedPresentations.clear();
+    agentRunsBufferedPageRevision = -1;
+    stopAgentRunsPageRequest();
+    if (agentRunsOverlayOpen) renderAgentRunsOverlay();
+    showToast(formatTemplate(getSafeUiText(i18n.agentRunsAdded, localization.defaults.agentRunsAdded), nodes.length));
+  }
+
+  function isAgentRunsV2Patch(msg, revision) {
+    return msg.version === 2 && msg.generation === agentRunsGeneration && agentRunsModel?.protocolVersion === 2 &&
+      isAgentRunsRevision(revision) && isAgentRunsRevision(msg.requiredPageRevision) &&
+      Array.isArray(msg.states) && msg.states.length <= MAX_AGENT_RUN_NODES;
+  }
+
+  function handleAgentRunsV2PinMessage(msg) {
+    if (!isAgentRunsV2Patch(msg, msg.pinRevision)) return;
+    const future = msg.requiredPageRevision > agentRunsModel.pageRevision;
+    if (future && msg.requiredPageRevision !== agentRunsBufferedPageRevision) return;
+    const byTarget = new Map(agentRunsModel.nodes.filter((node) => node.actionTarget).map((node) => [node.actionTarget, node]));
+    const updates = new Map();
+    for (const raw of msg.states) {
+      const target = strictAgentRunsToken(raw?.target);
+      if (!target || updates.has(target) || typeof raw.isPinned !== "boolean") return;
+      const node = byTarget.get(target);
+      if (future ? !!node : !node) return;
+      const previous = future ? agentRunsBufferedPins.get(target) : { revision: agentRunsPinRevisions.get(target) ?? -1, isPinned: node.isPinned };
+      if (previous && previous.revision === msg.pinRevision && previous.isPinned !== raw.isPinned) return;
+      updates.set(target, { revision: msg.pinRevision, isPinned: raw.isPinned });
+    }
+    if (future && new Set([...agentRunsBufferedPins.keys(), ...updates.keys()]).size > MAX_AGENT_RUN_NODES) return;
+    let changed = false;
+    for (const [target, update] of updates) {
+      const previousRevision = future ? agentRunsBufferedPins.get(target)?.revision ?? -1 : agentRunsPinRevisions.get(target) ?? -1;
+      if (update.revision <= previousRevision) continue;
+      if (future) agentRunsBufferedPins.set(target, update);
+      else {
+        byTarget.get(target).isPinned = update.isPinned;
+        agentRunsPinRevisions.set(target, update.revision);
+        const pending = agentRunsPendingPins.get(target);
+        if (pending?.generation === agentRunsGeneration && pending.desiredPinned === update.isPinned) agentRunsPendingPins.delete(target);
+        changed = true;
+      }
+    }
+    agentRunsPinRevision = Math.max(agentRunsPinRevision, msg.pinRevision);
+    if (changed && agentRunsOverlayOpen) renderAgentRunsOverlay();
+  }
+
+  function readAgentRunsPresentation(node) {
+    return { title: node.title, titleIsCustom: node.titleIsCustom, taskLabel: node.taskLabel, agentRole: node.agentRole,
+      started: node.started, lastActivity: node.lastActivity, directChildCount: node.directChildCount,
+      isBookmarked: node.isBookmarked, hasTags: node.hasTags, hasNote: node.hasNote };
+  }
+
+  function normalizeAgentRunsPresentation(raw) {
+    if (!raw || typeof raw !== "object" || !isAgentRunsRevision(raw.directChildCount)) return null;
+    const fields = readAgentRunsPresentation(raw);
+    for (const [field, max] of Object.entries({ title: 320, taskLabel: 160, agentRole: 120, started: 80, lastActivity: 80 })) {
+      if (typeof fields[field] !== "string" || fields[field].length > max || /[\u0000-\u001f\u007f]/u.test(fields[field])) return null;
+    }
+    for (const field of ["titleIsCustom", "isBookmarked", "hasTags", "hasNote"]) {
+      if (typeof fields[field] !== "boolean") return null;
+    }
+    return fields;
+  }
+
+  function handleAgentRunsPresentationMessage(msg) {
+    if (!isAgentRunsV2Patch(msg, msg.presentationRevision)) return;
+    const future = msg.requiredPageRevision > agentRunsModel.pageRevision;
+    if (future && msg.requiredPageRevision !== agentRunsBufferedPageRevision) return;
+    const byId = new Map(agentRunsModel.nodes.map((node) => [node.id, node]));
+    const updates = new Map();
+    for (const raw of msg.states) {
+      const id = strictAgentRunsToken(raw?.id);
+      const fields = normalizeAgentRunsPresentation(raw);
+      if (!id || !fields || updates.has(id) || (future ? byId.has(id) : !byId.has(id))) return;
+      const previous = future ? agentRunsBufferedPresentations.get(id) : {
+        revision: agentRunsPresentationRevisions.get(id) ?? -1, fields: readAgentRunsPresentation(byId.get(id)) };
+      if (previous && previous.revision === msg.presentationRevision && JSON.stringify(previous.fields) !== JSON.stringify(fields)) return;
+      updates.set(id, { revision: msg.presentationRevision, fields });
+    }
+    if (future && new Set([...agentRunsBufferedPresentations.keys(), ...updates.keys()]).size > MAX_AGENT_RUN_NODES) return;
+    let changed = false;
+    for (const [id, update] of updates) {
+      const previousRevision = future ? agentRunsBufferedPresentations.get(id)?.revision ?? -1 : agentRunsPresentationRevisions.get(id) ?? -1;
+      if (update.revision <= previousRevision) continue;
+      if (future) agentRunsBufferedPresentations.set(id, update);
+      else {
+        Object.assign(byId.get(id), update.fields);
+        agentRunsPresentationRevisions.set(id, update.revision);
+        changed = true;
+      }
+    }
+    agentRunsModel.presentationRevision = Math.max(agentRunsModel.presentationRevision, msg.presentationRevision);
+    if (changed && agentRunsOverlayOpen) renderAgentRunsOverlay();
+  }
+
   function handleCodexAgentRunsStateMessage(msg) {
+    if (msg.version === 2) {
+      handleAgentRunsV2StateMessage(msg);
+      return;
+    }
     if (Number(msg.version) !== 1) return;
     const generation = Number(msg.generation);
     if (!Number.isSafeInteger(generation) || generation < agentRunsGeneration) return;
@@ -3332,6 +3797,8 @@
       : "disabled";
     const nextModel = state === "ready" ? normalizeAgentRunsModel(msg.model) : null;
     const sameGeneration = generation === agentRunsGeneration;
+    if (sameGeneration && agentRunsModel?.protocolVersion === 2 && state === "ready") return;
+    if (!sameGeneration || state !== "ready") resetAgentRunsPaging();
     if (nextModel && sameGeneration && agentRunsModel && agentRunsPinRevision > nextModel.pinRevision) {
       const currentPinState = new Map(
         agentRunsModel.nodes
@@ -3361,6 +3828,11 @@
   }
 
   function handleCodexAgentRunPinStateMessage(msg) {
+    if (msg.version === 2) {
+      handleAgentRunsV2PinMessage(msg);
+      return;
+    }
+    if (agentRunsModel?.protocolVersion === 2) return;
     if (
       Number(msg.version) !== 1 ||
       Number(msg.generation) !== agentRunsGeneration ||
@@ -3393,8 +3865,9 @@
   }
 
   function handleCodexAgentRunPinResultMessage(msg) {
+    if ((msg.version === 2) !== (agentRunsModel?.protocolVersion === 2)) return;
     if (
-      Number(msg.version) !== 1 ||
+      (Number(msg.version) !== 1 && msg.version !== 2) ||
       Number(msg.generation) !== agentRunsGeneration ||
       agentRunsState !== "ready" ||
       !agentRunsModel
@@ -3413,6 +3886,13 @@
       return;
     }
     agentRunsPendingPins.delete(target);
+    if (msg.version === 2) {
+      if (typeof msg.isPinned === "boolean") {
+        handleAgentRunsV2PinMessage({ ...msg, states: [{ target, isPinned: msg.isPinned }] });
+      }
+      if (agentRunsOverlayOpen) renderAgentRunsOverlay();
+      return;
+    }
     if (typeof msg.isPinned === "boolean") {
       const node = agentRunsModel.nodes.find((candidate) => candidate.actionTarget === target);
       if (node) node.isPinned = msg.isPinned;
@@ -3636,6 +4116,7 @@
       return;
     }
     if (agentRunsState !== "ready" || !agentRunsModel || !(agentRunsOverlayRootEl instanceof HTMLElement)) return;
+    hideTurnQuotaTooltip();
     if (isMermaidPaneOpen()) closeMermaidPane({ restoreFocus: false });
     closeBranchOverlay({ restoreFocus: false, restorePageSearch: false });
     if (isPageSearchOpen()) closePageSearch();
@@ -3650,14 +4131,22 @@
     agentRunsTreeFocusNodeId = agentRunsModel.nodes.find((node) => node.isCurrent)?.id || "";
     syncSessionOverlayDocumentKeydown();
     renderAgentRunsOverlay();
+    const resumePage = agentRunsResumePageOnOpen;
+    agentRunsResumePageOnOpen = false;
+    if (resumePage && agentRunsModel.protocolVersion === 2 && agentRunsBufferedPageRevision === agentRunsModel.pageRevision + 1 && !agentRunsPagePending) {
+      requestAgentRunsMore();
+    }
   }
 
   function closeAgentRunsOverlay(options = {}) {
     if (!(agentRunsOverlayRootEl instanceof HTMLElement)) return;
+    // Preserve only an interrupted request as the intent to resume on the next open.
+    if (agentRunsOverlayOpen) agentRunsResumePageOnOpen = Boolean(agentRunsPagePending);
     cancelSessionOverlayBackdropFocus();
     rememberAgentRunsTreeViewport();
     cancelAgentRunsOverlayResize(false);
     agentRunsOverlayOpen = false;
+    stopAgentRunsPageRequest();
     syncSessionOverlayDocumentKeydown();
     if (agentRunsTreeRenderFrame) cancelAnimationFrame(agentRunsTreeRenderFrame);
     agentRunsTreeRenderFrame = 0;
@@ -3799,7 +4288,7 @@
     const viewport = el("div", {
       className: "agentRunsTreeViewport",
       tabIndex: 0,
-      role: "tree",
+      role: "group",
       ariaLabel: accessibleTitle,
     });
     setSessionOverlayFocusKey(viewport, "agent:viewport");
@@ -3807,9 +4296,14 @@
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.classList.add("agentRunsTreeConnectors");
     svg.setAttribute("aria-hidden", "true");
-    const nodeLayer = el("div", { className: "agentRunsTreeNodeLayer" });
-    for (const node of graph.orderedNodes) nodeLayer.appendChild(renderAgentRunsTreeNode(node, graph));
+    const nodeLayer = el("div", { className: "agentRunsTreeNodeLayer", role: "tree", ariaLabel: accessibleTitle });
     stage.append(svg, nodeLayer);
+    for (const node of graph.orderedNodes) {
+      const card = renderAgentRunsTreeNode(node, graph);
+      // Keep auxiliary paging controls in the shared scroll region, outside the history tree.
+      const isLoadControl = node.omitted && agentRunsModel.protocolVersion === 2 && agentRunsModel.continuationToken;
+      (isLoadControl ? stage : nodeLayer).appendChild(card);
+    }
     viewport.appendChild(stage);
     viewport.addEventListener("scroll", () => {
       agentRunsTreeScrollTop = viewport.scrollTop;
@@ -3833,6 +4327,24 @@
         viewport.scrollTop = restoreScrollTop;
         agentRunsTreeScrollTop = viewport.scrollTop;
       }
+      if (agentRunsRestoreAnchor) {
+        const anchor = agentRunsRestoreAnchor;
+        agentRunsRestoreAnchor = null;
+        const card = Array.from(stage.querySelectorAll(".agentRunsTreeNode")).find((entry) => entry.dataset.agentRunsNodeId === anchor.id);
+        if (card instanceof HTMLElement) {
+          viewport.scrollTop += card.getBoundingClientRect().top - viewport.getBoundingClientRect().top - anchor.offset;
+          agentRunsTreeScrollTop = viewport.scrollTop;
+        }
+      }
+      if (agentRunsNextPageFocusId) {
+        const id = agentRunsNextPageFocusId;
+        agentRunsNextPageFocusId = "";
+        const control = Array.from(stage.querySelectorAll("[role='treeitem']")).find((entry) => entry.dataset.agentRunsNodeId === id);
+        if (control instanceof HTMLElement) {
+          control.focus({ preventScroll: true });
+          return;
+        }
+      }
       restoreSessionOverlayFocus(
         agentRunsOverlayRootEl,
         restoreFocusKey,
@@ -3843,6 +4355,7 @@
 
   function buildAgentRunsGraph(model) {
     const nodes = model.nodes.map((node) => ({ ...node, currentPath: false }));
+    if (model.protocolVersion === 2) nodes.sort((a, b) => a.orderIndex - b.orderIndex);
     if (model.omittedCount > 0) {
       let omittedId = "__agent-runs-omitted__";
       while (nodes.some((node) => node.id === omittedId)) omittedId += "_";
@@ -3890,28 +4403,37 @@
     for (const node of nodes) node.currentPath = currentPath.has(node.id);
 
     const depthById = new Map();
-    const resolving = new Set();
-    const resolveDepth = (node) => {
-      if (!node || !node.parentId || !nodeById.has(node.parentId)) return 0;
-      const cached = depthById.get(node.id);
-      if (cached !== undefined) return cached;
-      if (resolving.has(node.id)) return 0;
-      resolving.add(node.id);
-      const depth = Math.min(MAX_AGENT_RUN_DEPTH, resolveDepth(nodeById.get(node.parentId)) + 1);
-      resolving.delete(node.id);
-      depthById.set(node.id, depth);
-      return depth;
-    };
-    for (const node of nodes) depthById.set(node.id, resolveDepth(node));
+    for (const node of nodes) {
+      if (depthById.has(node.id)) continue;
+      const path = [];
+      const seen = new Set();
+      let cursor = node;
+      while (cursor && !depthById.has(cursor.id) && !seen.has(cursor.id)) {
+        seen.add(cursor.id);
+        path.push(cursor);
+        cursor = nodeById.get(cursor.parentId);
+      }
+      let depth = cursor && depthById.has(cursor.id) ? depthById.get(cursor.id) + 1 : 0;
+      for (let index = path.length - 1; index >= 0; index -= 1) {
+        const value = model.protocolVersion === 2 ? depth : Math.min(MAX_AGENT_RUN_DEPTH, depth);
+        depthById.set(path[index].id, value);
+        depth += 1;
+      }
+    }
     const orderedNodes = [];
     const visited = new Set();
     const appendPreOrder = (nodeId) => {
-      if (!nodeId || visited.has(nodeId)) return;
-      const node = nodeById.get(nodeId);
-      if (!node) return;
-      visited.add(nodeId);
-      orderedNodes.push(node);
-      for (const childId of childrenByParent.get(nodeId) || []) appendPreOrder(childId);
+      const stack = [nodeId];
+      while (stack.length > 0) {
+        const id = stack.pop();
+        if (!id || visited.has(id)) continue;
+        const node = nodeById.get(id);
+        if (!node) continue;
+        visited.add(id);
+        orderedNodes.push(node);
+        const children = childrenByParent.get(id) || [];
+        for (let index = children.length - 1; index >= 0; index -= 1) stack.push(children[index]);
+      }
     };
     for (const rootId of childrenByParent.get("") || []) appendPreOrder(rootId);
     for (const node of nodes) appendPreOrder(node.id);
@@ -3941,12 +4463,26 @@
   }
 
   function renderAgentRunsTreeNode(node, graph) {
-    const card = el("article", { className: "agentRunsTreeNode" });
+    // Keep the visual wrapper transparent to the inner treeitem semantics.
+    const card = el("article", { className: "agentRunsTreeNode", role: "none" });
     card.dataset.agentRunsNodeId = node.id;
     const depth = graph.depthById.get(node.id) || 0;
     card.style.setProperty("--agent-runs-node-indent", Math.min(depth, 8) * 28 + "px");
     if (node.omitted) {
       card.classList.add("omitted");
+      if (agentRunsModel?.protocolVersion === 2 && agentRunsModel.continuationToken) {
+        card.classList.add("agentRunsLoadControls");
+        const more = el("button", { type: "button", className: "agentRunsReadMore", textContent: agentRunsPagePending
+          ? getSafeUiText(i18n.agentRunsReadingMore, localization.defaults.agentRunsReadingMore)
+          : formatTemplate(getSafeUiText(i18n.agentRunsReadMore, localization.defaults.agentRunsReadMore), agentRunsModel.omittedCount) });
+        // Keep keyboard focus while the request guard blocks repeated activation.
+        more.setAttribute("aria-disabled", String(!!agentRunsPagePending));
+        more.setAttribute("aria-busy", String(!!agentRunsPagePending));
+        setSessionOverlayFocusKey(more, "agent:more");
+        more.addEventListener("click", requestAgentRunsMore);
+        card.appendChild(more);
+        return card;
+      }
       const omitted = el("div", { className: "agentRunsTreeNodePrimary", tabIndex: 0, role: "treeitem" });
       omitted.dataset.agentRunsNodeId = node.id;
       omitted.dataset.agentRunsParentId = "";
@@ -4258,9 +4794,15 @@
         const parentRect = parentElement.getBoundingClientRect();
         const parentAnchorX = parentRect.left - stageRect.left + 18;
         const parentY = parentRect.bottom - stageRect.top;
-        const trunkX = Math.min(parentAnchorX, ...children.map((child) => child.left - 10));
-        const shoulderY = Math.min(...children.map((child) => child.branchY), parentY + 10);
-        const lastBranchY = Math.max(...children.map((child) => child.branchY));
+        // Keep extrema aggregation independent of the number of displayed siblings.
+        let trunkX = parentAnchorX;
+        let shoulderY = parentY + 10;
+        let lastBranchY = Number.NEGATIVE_INFINITY;
+        for (const child of children) {
+          trunkX = Math.min(trunkX, child.left - 10);
+          shoulderY = Math.min(shoulderY, child.branchY);
+          lastBranchY = Math.max(lastBranchY, child.branchY);
+        }
         const currentChild = children.find((child) => child.node.currentPath === true);
         const alternateChildren = children.filter((child) => child.node.currentPath !== true);
         const trunkPath = (endY) =>
@@ -4442,6 +4984,7 @@
       showToast(getSafeUiText(i18n.branchNone, localization.defaults.branchNone));
       return;
     }
+    hideTurnQuotaTooltip();
     if (isMermaidPaneOpen()) closeMermaidPane({ restoreFocus: false });
     branchOverlayRestorePageSearch = isPageSearchOpen();
     if (branchOverlayRestorePageSearch) closePageSearch();
@@ -6510,6 +7053,7 @@
 
     const target = findTimelineRowForAnchor(anchor);
     if (target) {
+      openAntigravityEditRecords(target);
       restoreTimelineElementToOffset(target, getTimelineCapturedTargetOffset(anchor));
       finish();
       return true;
@@ -6534,7 +7078,7 @@
 
     const resolved = findPageSearchCloseScrollTarget(anchor);
     if (!resolved || !(resolved.target instanceof HTMLElement)) return false;
-    return restoreTimelineElementToOffset(resolved.target, resolved.offsetTop);
+    return restoreTimelineElementToOffset(getAntigravityEditPositionElement(resolved.target), resolved.offsetTop);
   }
 
   function findPageSearchCloseScrollTarget(anchor) {
@@ -6698,7 +7242,8 @@
 
     const cardKey = typeof anchor.cardKey === "string" ? anchor.cardKey : "";
     if (cardKey) {
-      const exact = rows.find((row) => row.dataset.cardKey === cardKey);
+      const exact = rows.find((row) => row.dataset.cardKey === cardKey) ??
+        timelineEl.querySelector(`.antigravityEditRecords .row[data-card-key="${cssEscape(cardKey)}"]`);
       if (exact) return exact;
     }
 
@@ -6823,6 +7368,7 @@
   }
 
   function pauseVisibleLayoutWork() {
+    hideTurnQuotaTooltip();
     visibleLayoutResumePending = true;
     if (visibleLayoutReturnPending) retainStableVisibleLayoutWidth();
     if (visibleLayoutResumeFrame) {
@@ -6915,6 +7461,7 @@
   }
 
   function handleVisibleLayoutViewportResize() {
+    hideTurnQuotaTooltip();
     debugVisibleLayout("resize");
     if (!hostViewVisible || document.visibilityState === "hidden") {
       pauseVisibleLayoutWork();
@@ -7079,6 +7626,11 @@
       ...(webviewState && typeof webviewState === "object" ? webviewState : {}),
       restore,
       claudeProgressExpanded: [...expandedClaudeProgressIds].slice(-1000),
+      claudeVoiceCallSessionKey,
+      claudeVoiceCallExpanded: [...expandedClaudeVoiceCallIds].slice(-1000),
+      antigravityProgressSessionKey,
+      antigravityProgressExpanded: [...expandedAntigravityProgressIds].slice(-1000),
+      antigravityEditRecordsExpanded: [...expandedAntigravityEditRecords].slice(-1000),
     };
     vscode.setState(webviewState);
   }
@@ -7177,6 +7729,13 @@
     temporaryPerformanceMode = null;
     pendingDetailScrollAnchor = null;
     expandedClaudeProgressIds = new Set();
+    expandedClaudeVoiceCallIds = new Set();
+    claudeVoiceCallSessionKey = "";
+    expandedAntigravityProgressIds = new Set();
+    expandedAntigravityEditRecords = new Set();
+    expandedAntigravityTurnFiles = new Set();
+    expandedAntigravityDiffs = new Set();
+    antigravityProgressSessionKey = "";
     expandedStickyUserKeys = new Set();
     collapsedTurnIds = new Set();
     clearAllPageSearchTemporaryExpansions();
@@ -7231,6 +7790,7 @@
   }
 
   function openPageSearch() {
+    hideTurnQuotaTooltip();
     if (isMermaidPaneOpen()) closeMermaidPane({ restoreFocus: false });
     if (branchOverlayOpen) closeBranchOverlay({ restoreFocus: false, restorePageSearch: false });
     if (agentRunsOverlayOpen) closeAgentRunsOverlay({ restoreFocus: false });
@@ -7342,7 +7902,7 @@
       ...(typeof source.roleFilterKey === "string" ? { roleFilterKey: source.roleFilterKey } : {}),
       ...(typeof contentRevision === "number" ? { contentRevision } : {}),
       ...(anchor ? { anchor } : {}),
-      ...(normalizeClaudeProgressId(source.preferredProgressId) ? { preferredProgressId: source.preferredProgressId } : {}),
+      ...(normalizeSourceProgressId(source.preferredProgressId) ? { preferredProgressId: source.preferredProgressId } : {}),
       ...(normalizeClaudeQueuedInputId(source.preferredInputId) ? { preferredInputId: source.preferredInputId } : {}),
     };
   }
@@ -7580,6 +8140,7 @@
   }
 
   function hasPatchGroupsForPageSearchExpansion() {
+    if (model?.meta?.historySource === "antigravity" && model.antigravityTurnFileChanges?.length) return true;
     const items = model && Array.isArray(model.items) ? model.items : [];
     return items.some(
       (item) => item && item.type === "patchGroup" && Array.isArray(item.entries) && item.entries.length > 0,
@@ -7663,6 +8224,10 @@
         roles.add("assistant");
         continue;
       }
+      if (item.type === "antigravityProgress" && item.body) {
+        roles.add(item.kind === "queuedInput" ? "user" : "assistant");
+        continue;
+      }
       if (item.type === "claudeQueuedInput" && item.body) {
         roles.add("user");
         continue;
@@ -7676,7 +8241,7 @@
         continue;
       }
       if ((showDetails || item.alwaysVisible === true) && item.type === "note") {
-        roles.add("tool");
+        roles.add(item.claudeNotice?.kind === "pluginNote" ? "assistant" : "tool");
       }
     }
     return PAGE_SEARCH_ROLE_ORDER.filter((role) => roles.has(role));
@@ -8036,7 +8601,7 @@
 
     // Terminal output remains searchable while its disclosure is closed.
     if (element.closest(".terminalOutputCard .systemEventOutput")) return true;
-    if (element.closest(".claudeProgressBody")) return true;
+    if (element.closest(".claudeProgressBody, .antigravityProgressBody, .claudeVoiceCallBody")) return true;
 
     const closedDetails = element.closest("details:not([open])");
     if (closedDetails) {
@@ -8123,6 +8688,7 @@
 
   function resolvePageSearchTextRole(element) {
     if (!(element instanceof HTMLElement)) return "";
+    if (element.closest(".claudePluginNoteBody")) return "assistant";
     const bubble = element.closest(".bubble");
     if (bubble instanceof HTMLElement) {
       if (bubble.classList.contains("user")) return "user";
@@ -8247,8 +8813,11 @@
     const activeTarget = getPageSearchResultTargetElement(activeResult);
     if (activeTarget instanceof HTMLElement) {
       const thinking = activeTarget.closest("details.claudeThinking");
+      const nativeThinking = activeTarget.closest("details.antigravityThinking");
       // Search input/navigation can expand without scrolling; background refreshes must respect a manual close.
       if (reveal || options.expandThinking === true || options.focusResult === true) setClaudeThinkingExpanded(thinking, true);
+      if (reveal || options.expandThinking === true || options.focusResult === true) setAntigravityThinkingExpanded(nativeThinking, true);
+      if (reveal || options.expandThinking === true || options.focusResult === true) setClaudeVoiceCallExpanded(activeTarget.closest("details.claudeVoiceCallDetails"), true);
       if (activeResult.kind === "mermaid") {
         activeTarget.classList.add("pageSearchMermaidMatch-active");
       } else {
@@ -9132,6 +9701,7 @@
     }
     renderDepth += 1;
     try {
+    hideTurnQuotaTooltip();
     closeBranchOccurrenceMenu();
     if (lazyImageObserver) lazyImageObserver.disconnect();
     if (lazyMermaidObserver) lazyMermaidObserver.disconnect();
@@ -9155,6 +9725,7 @@
       clearSessionAnnotationHeader();
       renderCurrentSessionMetadata();
       currentTurnSummaryById = new Map();
+      currentTurnQuotaById = new Map();
       resetRunningTurnIndicators();
       scheduleStickyUserOverlayUpdate();
       return;
@@ -9171,11 +9742,15 @@
     const turnTimelineEnabled = isTurnTimelineEnabled();
     const turnTimelineLive = isTurnTimelineLive();
     const turnSummaryById = turnTimelineEnabled ? buildTurnSummaryMap(model.turns) : new Map();
+    currentTurnQuotaById = turnQuotaWindows.length > 0 && turnTimelineEnabled && model.meta?.historySource === "codex"
+      ? buildTurnQuotaMap(items, turnSummaryById)
+      : new Map();
     const turnRunKeyByItemIndex = turnTimelineEnabled ? buildTurnRunKeyByItemIndex(items, turnSummaryById) : new Map();
     currentTurnSummaryById = turnSummaryById;
     resetRunningTurnIndicators({ keepFallback: turnTimelineLive });
     const useStickyUserPrompt = stickyUserPromptEnabled === true;
     const renderedEntries = [];
+    const { cardsByAnchor, recordsByIndex } = prepareAntigravityTurnChanges(items);
     let pendingThinkingMs = null;
     let pendingThinkingTurnId = "";
     for (const [itemIndex, item] of items.entries()) {
@@ -9186,28 +9761,43 @@
       if ((pendingThinkingTurnId && thinkingTurnId && pendingThinkingTurnId !== thinkingTurnId) ||
           (item.type === "message" && item.role !== "assistant") ||
           item.type === "claudeQueuedInput" || item.type === "crossSessionMessage" || item.type === "taskNotification" ||
+          (item.type === "antigravityProgress" && item.kind === "queuedInput") ||
           item.type === "protocolContext" || (item.type === "systemEvent" && item.kind === "requestInterrupted")) {
         pendingThinkingMs = null;
         pendingThinkingTurnId = "";
       }
-      if (item.type === "claudeProgress") {
+      if (item.type === "claudeProgress" || item.type === "antigravityProgress" && item.kind !== "queuedInput") {
         pendingThinkingMs = addClaudeThinkingDuration(pendingThinkingMs, item.durationMs);
         if (thinkingTurnId) pendingThinkingTurnId = thinkingTurnId;
       }
       const rendered = renderItem(item, itemIndex);
-      if (!rendered) continue;
-      if (pendingThinkingMs !== null && (item.type === "claudeProgress" ||
-          (item.type === "message" && item.role === "assistant") || item.type === "tool" || item.type === "patchGroup")) {
-        appendClaudeThinkingDuration(rendered, pendingThinkingMs);
-        pendingThinkingMs = null;
-        pendingThinkingTurnId = "";
+      if (rendered) {
+        const records = recordsByIndex.get(itemIndex);
+        if (!records && pendingThinkingMs !== null && (item.type === "claudeProgress" || item.type === "antigravityProgress" && item.kind !== "queuedInput" ||
+            (item.type === "message" && item.role === "assistant") || item.type === "tool" || item.type === "patchGroup")) {
+          appendClaudeThinkingDuration(rendered, pendingThinkingMs);
+          pendingThinkingMs = null;
+          pendingThinkingTurnId = "";
+        }
+        const turn = rawTurnId ? turnSummaryById.get(rawTurnId) : null;
+        const emptyActiveCandidate = isBasicModeEmptyActiveTurnCandidate(turn, rawTurnId);
+        const turnId = turn && !emptyActiveCandidate ? rawTurnId : "";
+        if (!turnId && rendered instanceof HTMLElement) delete rendered.dataset.turnId;
+        const turnRunKey = turnId ? turnRunKeyByItemIndex.get(itemIndex) || `run-${itemIndex}` : "";
+        if (records) records.appendChild(rendered);
+        else renderedEntries.push({ item, itemIndex, rendered, turnId, turn, turnRunKey });
       }
-      const turn = rawTurnId ? turnSummaryById.get(rawTurnId) : null;
-      const emptyActiveCandidate = isBasicModeEmptyActiveTurnCandidate(turn, rawTurnId);
-      const turnId = turn && !emptyActiveCandidate ? rawTurnId : "";
-      if (!turnId && rendered instanceof HTMLElement) delete rendered.dataset.turnId;
-      const turnRunKey = turnId ? turnRunKeyByItemIndex.get(itemIndex) || `run-${itemIndex}` : "";
-      renderedEntries.push({ item, itemIndex, rendered, turnId, turn, turnRunKey });
+      const nativeCard = cardsByAnchor.get(itemIndex);
+      if (nativeCard) {
+        const turn = turnSummaryById.get(nativeCard.id);
+        const turnId = turn ? nativeCard.id : "";
+        const turnRunKey = turnId ? turnRunKeyByItemIndex.get(itemIndex) || `run-${itemIndex}` : "";
+        if (turnId) nativeCard.row.dataset.turnId = turnId;
+        renderedEntries.push({
+          item: { type: "antigravityTurnFileChanges" }, itemIndex,
+          rendered: nativeCard.row, turnId, turn, turnRunKey,
+        });
+      }
     }
     const liveRunningTurnId = turnTimelineLive ? normalizeTurnId(model && model.liveRunningTurnId) : "";
     const liveRunningTurn = liveRunningTurnId ? turnSummaryById.get(liveRunningTurnId) : null;
@@ -9335,6 +9925,9 @@
       syncRunningTurnElapsedTimer();
     } else {
       resetRunningTurnIndicators({ keepFallback: false });
+    }
+    if (timelineEl.childElementCount === 0 && Array.isArray(model.items)) {
+      appendEmptyTimelineCard(showDetails ? null : getDetailsOnlyTimelineNotice(items));
     }
     refreshStickyUserRows();
     schedulePatchLayoutSync();
@@ -9677,15 +10270,15 @@
       const durationText = buildTurnCompletedDurationText(turn);
       if (durationText) main.appendChild(el("span", { className: "turnMarkerMeta", textContent: durationText }));
 
-      const counts = buildTurnEndCounts(turn);
-      if (counts.text) {
-        collapsedCountsEl = el("div", { className: "turnMarkerCounts turnCollapsedSummaryCounts", textContent: counts.text });
-      }
+      collapsedCountsEl = renderTurnCounts(turn, turnId, "turnCollapsedSummaryCounts", row, true);
     } else {
       appendTurnCollapseStateBadge(main, turn, turnId);
     }
     line.appendChild(main);
-    if (collapsedCountsEl) line.appendChild(collapsedCountsEl);
+    if (collapsedCountsEl) {
+      line.appendChild(collapsedCountsEl);
+      line.classList.toggle("turnMarkerLine-hasQuota", collapsedCountsEl.classList.contains("turnMarkerCounts-hasQuota"));
+    }
     row.appendChild(line);
     configureTurnMarkerToggle(row, turn, turnId, normalizedRunKey);
     return row;
@@ -9723,10 +10316,10 @@
     appendTurnCollapseStateBadge(main, turn, turnId);
     line.appendChild(main);
 
-    const counts = buildTurnEndCounts(turn);
-    if (counts.text) {
-      const countsEl = el("div", { className: "turnMarkerCounts", textContent: counts.text });
+    const countsEl = renderTurnCounts(turn, turnId, "", row);
+    if (countsEl) {
       line.appendChild(countsEl);
+      line.classList.toggle("turnMarkerLine-hasQuota", countsEl.classList.contains("turnMarkerCounts-hasQuota"));
     }
     row.appendChild(line);
     return row;
@@ -10041,8 +10634,9 @@
     return chip;
   }
 
-  function appendRunningTurnChipContent(container, turn, fallbackTurnId) {
+  function appendRunningTurnChipContent(container, turn, fallbackTurnId, includeQuota = true) {
     const turnId = normalizeTurnId((turn && turn.id) || fallbackTurnId);
+    container.removeAttribute("aria-describedby");
     container.appendChild(el("span", { className: "runningTurnChipTitle", textContent: buildTurnNumberLabel(turn, turnId) }));
     container.appendChild(
       el("span", {
@@ -10071,6 +10665,9 @@
     if (activityText) {
       container.appendChild(el("span", { className: "runningTurnChipLastActivity runningTurnChipTime", textContent: activityText }));
     }
+    const quota = includeQuota ? renderTurnQuotaGroup(turnId, container, container instanceof HTMLButtonElement) : null;
+    if (quota) container.appendChild(quota);
+    container.classList.toggle("runningTurnChip-hasQuota", !!quota);
   }
 
   function buildRunningTurnChipTooltip(turn, fallbackTurnId, options = {}) {
@@ -10173,7 +10770,8 @@
     }
     const button = ensureRunningTurnFallbackChip();
     button.textContent = "";
-    appendRunningTurnChipContent(button, turn, turnId);
+    // Keep the floating locator focused on the running turn and its jump action.
+    appendRunningTurnChipContent(button, turn, turnId, false);
     applyRunningTurnActivityState(button, activityState);
     button.dataset.turnId = turnId;
     applyRunningTurnChipTooltip(button, turn, turnId, { includeJumpLabel: true });
@@ -10360,33 +10958,296 @@
     return getLatestMeaningfulTimelineCard(turnCards);
   }
 
+  function bindTurnQuotaTooltip(anchor, sections, options = {}) {
+    if (!(anchor instanceof HTMLElement)) return;
+    const content = Array.isArray(sections) && sections.length <= 3
+      ? sections.map((section) => ({
+          heading: typeof section?.heading === "string" ? section.heading : "",
+          rows: Array.isArray(section?.rows) ? section.rows.slice(0, 2).filter((row) =>
+            row && typeof row.label === "string" && row.label.length > 0 && row.label.length <= 128 &&
+            typeof row.value === "string" && row.value.length > 0 && row.value.length <= 256,
+          ).map((row) => ({ label: row.label, value: row.value })) : [],
+        })).filter((section) => section.heading.length <= 320 && section.rows.length > 0)
+      : [];
+    const previous = turnQuotaTooltipState.bindings.get(anchor);
+    if (content.length === 0) {
+      if (previous) {
+        turnQuotaTooltipState.bindings.set(anchor, {
+          anchor, sections: [], hover: false, focus: false, focusOwner: null, showHeadings: false,
+        });
+        if ([turnQuotaTooltipState.activeBinding, turnQuotaTooltipState.hoveredBinding, turnQuotaTooltipState.focusedBinding]
+          .some((binding) => binding?.anchor === anchor)) hideTurnQuotaTooltip();
+      }
+      return;
+    }
+    const settings = options && typeof options === "object" ? options : {};
+    const binding = {
+      anchor,
+      sections: content,
+      hover: settings.hover === true,
+      focus: settings.focus === true,
+      focusOwner: settings.focusOwner instanceof HTMLElement ? settings.focusOwner : null,
+      showHeadings: settings.showHeadings === true,
+    };
+    turnQuotaTooltipState.bindings.set(anchor, binding);
+    if (previous) {
+      if ([turnQuotaTooltipState.activeBinding, turnQuotaTooltipState.hoveredBinding, turnQuotaTooltipState.focusedBinding]
+        .includes(previous)) hideTurnQuotaTooltip();
+      return;
+    }
+    anchor.addEventListener("pointerenter", handleTurnQuotaTooltipPointerEnter);
+    anchor.addEventListener("pointerleave", handleTurnQuotaTooltipPointerLeave);
+    anchor.addEventListener("focus", handleTurnQuotaTooltipFocus);
+    anchor.addEventListener("blur", handleTurnQuotaTooltipBlur);
+  }
+
+  function isTurnQuotaTooltipBindingVisible(binding) {
+    if (turnQuotaWindows.length === 0 || !binding || !(binding.anchor instanceof HTMLElement) || !binding.anchor.isConnected ||
+      isDeferredRenderPaused() || agentRunsOverlayOpen || branchOverlayOpen ||
+      isImagePreviewOpen() || isMermaidPaneOpen() ||
+      branchChoiceMenuEl instanceof HTMLElement || branchChoicePreviewEl instanceof HTMLElement) return false;
+    const anchor = binding.anchor;
+    const style = window.getComputedStyle(anchor);
+    if (style.visibility === "hidden" || style.visibility === "collapse" || anchor.getClientRects().length === 0) return false;
+    const rect = anchor.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0 &&
+      rect.left < window.innerWidth && rect.top < window.innerHeight;
+  }
+
+  function isTurnQuotaTooltipBindingFocused(binding) {
+    if (!binding) return false;
+    const owner = binding.focusOwner instanceof HTMLElement && binding.focusOwner.contains(binding.anchor)
+      ? binding.focusOwner : binding.anchor;
+    return owner instanceof HTMLElement && owner.isConnected && owner.contains(document.activeElement);
+  }
+
+  function handleTurnQuotaTooltipPointerEnter(event) {
+    const binding = turnQuotaTooltipState.bindings.get(event.currentTarget);
+    if (!binding?.hover || event.pointerType === "touch") return;
+    turnQuotaTooltipState.hoveredBinding = binding;
+    turnQuotaTooltipState.focusedBinding = getFocusedTurnQuotaTooltipBinding();
+    cancelTurnQuotaTooltipClose();
+    cancelTurnQuotaTooltipShow();
+    addTurnQuotaTooltipListeners();
+    if (turnQuotaTooltipState.activeBinding === binding) return;
+    turnQuotaTooltipState.showTimer = window.setTimeout(() => {
+      turnQuotaTooltipState.showTimer = 0;
+      if (turnQuotaTooltipState.hoveredBinding === binding) showTurnQuotaTooltip(binding);
+    }, 220);
+  }
+
+  function handleTurnQuotaTooltipPointerLeave(event) {
+    const binding = turnQuotaTooltipState.bindings.get(event.currentTarget);
+    if (!binding || turnQuotaTooltipState.hoveredBinding !== binding) return;
+    turnQuotaTooltipState.hoveredBinding = null;
+    cancelTurnQuotaTooltipShow();
+    scheduleTurnQuotaTooltipClose();
+  }
+
+  function handleTurnQuotaTooltipFocus(event) {
+    const binding = turnQuotaTooltipState.bindings.get(event.currentTarget);
+    if (!binding?.focus) return;
+    turnQuotaTooltipState.focusedBinding = binding;
+    cancelTurnQuotaTooltipShow();
+    cancelTurnQuotaTooltipClose();
+    showTurnQuotaTooltip(binding);
+  }
+
+  function handleTurnQuotaTooltipBlur(event) {
+    const binding = turnQuotaTooltipState.bindings.get(event.currentTarget);
+    if (!binding || turnQuotaTooltipState.focusedBinding !== binding) return;
+    turnQuotaTooltipState.focusedBinding = null;
+    scheduleTurnQuotaTooltipClose();
+  }
+
+  function cancelTurnQuotaTooltipShow() {
+    if (turnQuotaTooltipState.showTimer) window.clearTimeout(turnQuotaTooltipState.showTimer);
+    turnQuotaTooltipState.showTimer = 0;
+  }
+
+  function getFocusedTurnQuotaTooltipBinding() {
+    const binding = turnQuotaTooltipState.bindings.get(document.activeElement);
+    return binding?.focus && isTurnQuotaTooltipBindingFocused(binding) ? binding : null;
+  }
+
+  function cancelTurnQuotaTooltipClose() {
+    if (turnQuotaTooltipState.closeTimer) window.clearTimeout(turnQuotaTooltipState.closeTimer);
+    turnQuotaTooltipState.closeTimer = 0;
+  }
+
+  function scheduleTurnQuotaTooltipClose() {
+    cancelTurnQuotaTooltipClose();
+    turnQuotaTooltipState.closeTimer = window.setTimeout(() => {
+      turnQuotaTooltipState.closeTimer = 0;
+      const state = turnQuotaTooltipState;
+      if (state.pointerWithin && isTurnQuotaTooltipBindingVisible(state.activeBinding)) return;
+      if (state.showTimer) return;
+      const hovered = isTurnQuotaTooltipBindingVisible(state.hoveredBinding) ? state.hoveredBinding : null;
+      state.focusedBinding = getFocusedTurnQuotaTooltipBinding();
+      const focused = isTurnQuotaTooltipBindingFocused(state.focusedBinding) &&
+        isTurnQuotaTooltipBindingVisible(state.focusedBinding) ? state.focusedBinding : null;
+      if (hovered || focused) showTurnQuotaTooltip(hovered || focused);
+      else hideTurnQuotaTooltip();
+    }, 180);
+  }
+
+  function showTurnQuotaTooltip(binding) {
+    if (!isTurnQuotaTooltipBindingVisible(binding)) {
+      hideTurnQuotaTooltip();
+      return;
+    }
+    const state = turnQuotaTooltipState;
+    cancelTurnQuotaTooltipShow();
+    cancelTurnQuotaTooltipClose();
+    if (state.activeBinding === binding && state.element instanceof HTMLElement) return;
+    if (state.positionFrame) cancelAnimationFrame(state.positionFrame);
+    state.positionFrame = 0;
+    let popup = state.element;
+    if (!(popup instanceof HTMLElement)) {
+      popup = el("div", { id: "turnQuotaTooltip", className: "turnQuotaTooltip", role: "tooltip" });
+      // The anchors provide complete static descriptions; this portal is their visual equivalent.
+      popup.setAttribute("aria-hidden", "true");
+      popup.tabIndex = -1;
+      // Keep pointer interaction from moving focus into the hidden visual duplicate.
+      popup.addEventListener("mousedown", (event) => event.preventDefault());
+      popup.addEventListener("pointerenter", () => {
+        if (turnQuotaTooltipState.element !== popup) return;
+        turnQuotaTooltipState.pointerWithin = true;
+        cancelTurnQuotaTooltipClose();
+      });
+      popup.addEventListener("pointerleave", () => {
+        if (turnQuotaTooltipState.element !== popup) return;
+        turnQuotaTooltipState.pointerWithin = false;
+        scheduleTurnQuotaTooltipClose();
+      });
+      document.body.appendChild(popup);
+      state.element = popup;
+    }
+    popup.replaceChildren();
+    popup.hidden = false;
+    popup.style.visibility = "hidden";
+    state.pointerWithin = false;
+    for (const section of binding.sections) {
+      if (binding.showHeadings && section.heading) {
+        popup.appendChild(el("div", { className: "turnQuotaTooltipHeading", textContent: section.heading }));
+      }
+      for (const row of section.rows) {
+        const line = el("div", { className: "turnQuotaTooltipRow" });
+        line.append(el("span", { className: "turnQuotaTooltipLabel", textContent: row.label }),
+          el("span", { className: "turnQuotaTooltipValue", textContent: row.value }));
+        popup.appendChild(line);
+      }
+    }
+    state.activeBinding = binding;
+    addTurnQuotaTooltipListeners();
+    state.positionFrame = requestAnimationFrame(() => {
+      state.positionFrame = 0;
+      if (state.element !== popup || state.activeBinding !== binding) return;
+      if (!isTurnQuotaTooltipBindingVisible(binding)) {
+        hideTurnQuotaTooltip();
+        return;
+      }
+      const rect = binding.anchor.getBoundingClientRect();
+      const margin = 8;
+      const left = Math.min(Math.max(margin, rect.right - popup.offsetWidth),
+        Math.max(margin, window.innerWidth - popup.offsetWidth - margin));
+      const below = rect.bottom + 5;
+      const top = below + popup.offsetHeight <= window.innerHeight - margin
+        ? below : Math.max(margin, rect.top - popup.offsetHeight - 5);
+      popup.style.left = left + "px";
+      popup.style.top = top + "px";
+      popup.style.visibility = "";
+    });
+  }
+
+  function addTurnQuotaTooltipListeners() {
+    if (turnQuotaTooltipState.listening) return;
+    turnQuotaTooltipState.listening = true;
+    document.addEventListener("scroll", handleTurnQuotaTooltipScroll, true);
+    document.addEventListener("pointerdown", handleTurnQuotaTooltipOutside, true);
+    window.addEventListener("keydown", handleTurnQuotaTooltipKeydown, true);
+  }
+
+  function handleTurnQuotaTooltipScroll(event) {
+    const popup = turnQuotaTooltipState.element;
+    if (popup instanceof HTMLElement && event.target instanceof Node && popup.contains(event.target)) return;
+    hideTurnQuotaTooltip();
+  }
+
+  function handleTurnQuotaTooltipOutside(event) {
+    const state = turnQuotaTooltipState;
+    if (event.target instanceof Node && ((state.element instanceof HTMLElement && state.element.contains(event.target)) ||
+      state.activeBinding?.anchor.contains(event.target))) return;
+    hideTurnQuotaTooltip();
+  }
+
+  function handleTurnQuotaTooltipKeydown(event) {
+    if (event.key !== "Escape") return;
+    const popup = turnQuotaTooltipState.element;
+    const visible = popup instanceof HTMLElement && !popup.hidden && popup.style.visibility !== "hidden";
+    hideTurnQuotaTooltip();
+    if (!visible) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
+  function hideTurnQuotaTooltip() {
+    const state = turnQuotaTooltipState;
+    cancelTurnQuotaTooltipShow();
+    cancelTurnQuotaTooltipClose();
+    if (state.positionFrame) cancelAnimationFrame(state.positionFrame);
+    state.positionFrame = 0;
+    if (state.listening) {
+      document.removeEventListener("scroll", handleTurnQuotaTooltipScroll, true);
+      document.removeEventListener("pointerdown", handleTurnQuotaTooltipOutside, true);
+      window.removeEventListener("keydown", handleTurnQuotaTooltipKeydown, true);
+    }
+    state.listening = false;
+    const popup = state.element;
+    state.element = null;
+    state.activeBinding = null;
+    state.hoveredBinding = null;
+    state.focusedBinding = null;
+    state.pointerWithin = false;
+    if (popup instanceof HTMLElement) {
+      popup.hidden = true;
+      popup.replaceChildren();
+      popup.remove();
+    }
+  }
+
   function buildTurnEndCounts(turn) {
     if (!turn || typeof turn !== "object") return { text: "", tooltip: "" };
+    const tokenValue = (key, value) => turn.tokenAvailability?.[key] === "unavailable" ? "—"
+      : `${turn.tokenAvailability?.[key] === "partial" ? "≥ " : ""}${getUsageNumber(value)}`;
     const itemCount = normalizeCount(turn.itemCount);
     const toolCount = normalizeCount(turn.toolCount);
     const patchEntryCount = normalizeCount(turn.patchEntryCount);
     const usageRecordCount = normalizeCount(turn.usageRecordCount);
-    const inputTokens = normalizeCount(turn.inputTokens);
-    const outputTokens = normalizeCount(turn.outputTokens);
-    const totalTokens = normalizeCount(turn.totalTokens);
+    const inputTokens = turn.tokenAvailability?.inputTokens === "unavailable" ? 0 : normalizeCount(turn.inputTokens);
+    const outputTokens = turn.tokenAvailability?.outputTokens === "unavailable" ? 0 : normalizeCount(turn.outputTokens);
+    const totalAvailability = turn.tokenAvailability?.totalTokens;
+    const totalTokens = totalAvailability === "unavailable" ? 0 : normalizeCount(turn.totalTokens);
     const parts = [];
     let hasTokenParts = false;
     if (itemCount > 0) parts.push(formatTemplate(getSafeUiText(i18n.turnItemCount, localization.defaults.turnItemCount), itemCount));
     if (toolCount > 0) parts.push(formatTemplate(getSafeUiText(i18n.turnToolCount, localization.defaults.turnToolCount), toolCount));
-    if (patchEntryCount > 0) {
+    if (turn.antigravityChangedFiles) {
+      parts.push(getAntigravityChangedFileCountText(turn.antigravityChangedFiles.count, turn.antigravityChangedFiles.incomplete));
+    } else if (patchEntryCount > 0) {
       parts.push(formatTemplate(getSafeUiText(i18n.turnPatchCount, localization.defaults.turnPatchCount), patchEntryCount));
     }
-    if (inputTokens > 0) {
-      parts.push(formatTemplate(getSafeUiText(i18n.turnTokenInput, localization.defaults.turnTokenInput), getUsageNumber(inputTokens)));
+    if (inputTokens > 0 || turn.tokenAvailability) {
+      parts.push(formatTemplate(getSafeUiText(i18n.turnTokenInput, localization.defaults.turnTokenInput), tokenValue("inputTokens", inputTokens)));
       hasTokenParts = true;
     }
-    if (outputTokens > 0) {
-      parts.push(formatTemplate(getSafeUiText(i18n.turnTokenOutput, localization.defaults.turnTokenOutput), getUsageNumber(outputTokens)));
+    if (outputTokens > 0 || turn.tokenAvailability) {
+      parts.push(formatTemplate(getSafeUiText(i18n.turnTokenOutput, localization.defaults.turnTokenOutput), tokenValue("outputTokens", outputTokens)));
       hasTokenParts = true;
     }
     const totalAddsInformation = totalTokens > 0 && inputTokens + outputTokens !== totalTokens;
-    if (totalAddsInformation) {
-      parts.push(formatTemplate(getSafeUiText(i18n.turnTokenTotal, localization.defaults.turnTokenTotal), getUsageNumber(totalTokens)));
+    if (totalAddsInformation || totalAvailability === "partial" || totalAvailability === "unavailable") {
+      parts.push(formatTemplate(getSafeUiText(i18n.turnTokenTotal, localization.defaults.turnTokenTotal), tokenValue("totalTokens", totalTokens)));
       hasTokenParts = true;
     }
     if (!hasTokenParts && usageRecordCount > 0) {
@@ -10394,8 +11255,265 @@
     }
     return {
       text: parts.join(" / "),
-      tooltip: "",
+      tooltip: turn.tokenAvailability && Object.values(turn.tokenAvailability).some(quality => quality !== "available")
+        ? getSafeUiText(i18n.turnTokenQuality, localization.defaults.turnTokenQuality) : "",
     };
+  }
+
+  // Keep each turn's credits separate from the latest complete entries for each window.
+  function buildTurnQuotaMap(items, turns) {
+    const latest = new Map();
+    if (!Array.isArray(items) || !(turns instanceof Map)) return latest;
+    for (const [turnId, turn] of turns) {
+      const entry = formatTurnCreditEntry(turn?.creditBalance);
+      if (entry) latest.set(turnId, [entry]);
+    }
+    for (const item of items) {
+      if (!item || item.type !== "usage") continue;
+      const turnId = normalizeTurnId(item.turnId);
+      if (!turnId || !turns.has(turnId)) continue;
+      const entries = [...(latest.get(turnId) || [])];
+      const seen = new Set();
+      for (const entry of formatTurnQuotaEntries(item)) {
+        const minutes = entry.windowMinutes;
+        if ((minutes !== 300 && minutes !== 10080) || seen.has(minutes)) continue;
+        seen.add(minutes);
+        const index = entries.findIndex((previous) => previous.windowMinutes === minutes);
+        if (index < 0) entries.push(entry);
+        else entries[index] = entry;
+      }
+      latest.set(turnId, entries);
+    }
+    return latest;
+  }
+
+  function formatTurnCreditEntry(balance) {
+    if (!balance || typeof balance !== "object" || Array.isArray(balance) ||
+      !Number.isSafeInteger(balance.remaining) || balance.remaining < 0) return null;
+    return {
+      kind: "credits",
+      label: formatTurnQuotaLabel(getSafeUiText(i18n.quotaCredits, localization.defaults.quotaCredits)),
+      remainingText: formatTemplate(getSafeUiText(i18n.quotaCreditsRemaining, localization.defaults.quotaCreditsRemaining),
+        getUsageNumber(balance.remaining)),
+      recordedValue: formatTurnQuotaRecorded(balance.recordedAtIso),
+    };
+  }
+
+  function normalizeQuotaText(value) {
+    return typeof value === "string" ? value.replace(/[\u0000-\u001f\u007f]/gu, "").trim().slice(0, 80) : "";
+  }
+
+  function formatTurnQuotaLabel(window) {
+    // Preserve separator spacing from the locale, including English trailing spaces.
+    const template = typeof i18n.quotaWindowLabel === "string" && i18n.quotaWindowLabel.trim()
+      ? i18n.quotaWindowLabel : localization.defaults.quotaWindowLabel;
+    return formatTemplate(template, window);
+  }
+
+  function formatTurnQuotaEntries(item) {
+    const limits = item?.rateLimits;
+    if (!limits || typeof limits !== "object" || Array.isArray(limits)) return [];
+    const entries = [];
+    const bucketId = normalizeQuotaText(limits.limitId);
+    const bucket = bucketId && bucketId !== "codex" ? normalizeQuotaText(limits.limitName) || bucketId : "";
+    let recordedValue = null;
+    for (const [index, name] of ["primary", "secondary"].entries()) {
+      const limit = limits[name];
+      const used = limit?.usedPercent;
+      if (!limit || typeof limit !== "object" || Array.isArray(limit) ||
+        typeof used !== "number" || !Number.isFinite(used) || used < 0 || used > Number.MAX_SAFE_INTEGER) continue;
+      const minutes = limit.windowMinutes;
+      const validMinutes = Number.isSafeInteger(minutes) && minutes > 0;
+      let label = minutes === 10080
+        ? getSafeUiText(i18n.quotaWeeklyWindow, localization.defaults.quotaWeeklyWindow)
+        : validMinutes && minutes % 1440 === 0
+          ? formatTemplate(getSafeUiText(i18n.quotaDaysWindow, localization.defaults.quotaDaysWindow), getUsageNumber(minutes / 1440))
+          : validMinutes && minutes % 60 === 0 && minutes < 1440
+            ? formatTemplate(getSafeUiText(i18n.quotaHoursWindow, localization.defaults.quotaHoursWindow), getUsageNumber(minutes / 60))
+            : validMinutes
+              ? formatTemplate(getSafeUiText(i18n.quotaMinutesWindow, localization.defaults.quotaMinutesWindow), getUsageNumber(minutes))
+              : formatTemplate(getSafeUiText(i18n.quotaUnknownWindow, localization.defaults.quotaUnknownWindow), index + 1);
+      if (bucket) label = formatTemplate(getSafeUiText(i18n.quotaBucketWindow, localization.defaults.quotaBucketWindow), bucket, label);
+      const remaining = Math.max(0, 100 - used);
+      // Preserve true zero/full boundaries while displaying only integer percentages.
+      const remainingText = used > 99 && used < 100
+        ? getSafeUiText(i18n.quotaRemainingBelow, localization.defaults.quotaRemainingBelow)
+        : used > 0 && used < 1
+          ? getSafeUiText(i18n.quotaRemainingAbove, localization.defaults.quotaRemainingAbove)
+          : formatTemplate(getSafeUiText(i18n.quotaRemaining, localization.defaults.quotaRemaining),
+            remaining.toLocaleString(undefined, { maximumFractionDigits: 0 }));
+      if (recordedValue === null) recordedValue = formatTurnQuotaRecorded(item.timestampIso);
+      entries.push({
+        label,
+        windowMinutes: validMinutes ? minutes : null,
+        remainingText,
+        recordedValue,
+        resetValue: formatTurnQuotaReset(limit, item.timestampIso),
+      });
+    }
+    if (entries.length === 2 && entries[0].label === entries[1].label) {
+      for (const [index, entry] of entries.entries()) {
+        entry.label = formatTemplate(getSafeUiText(i18n.quotaDuplicateWindow, localization.defaults.quotaDuplicateWindow), entry.label, index + 1);
+      }
+    }
+    for (const entry of entries) {
+      entry.label = formatTurnQuotaLabel(entry.label);
+    }
+    return entries;
+  }
+
+  function selectTurnQuotaEntries(entries, windows) {
+    const selected = normalizeTurnQuotaWindows(windows);
+    const available = Array.isArray(entries) ? entries : [];
+    // Credits follow both periods regardless of selection or source-record order.
+    return [["fiveHour", 300], ["weekly", 10080], ["credits", "credits"]]
+      .filter(([selection]) => selected.includes(selection))
+      .map(([, key]) => available.find((entry) => key === "credits"
+        ? entry?.kind === "credits" : entry?.windowMinutes === key) || createTurnQuotaPlaceholder(key));
+  }
+
+  function createTurnQuotaPlaceholder(minutes) {
+    const credits = minutes === "credits";
+    const window = credits
+      ? getSafeUiText(i18n.quotaCredits, localization.defaults.quotaCredits)
+      : minutes === 10080
+      ? getSafeUiText(i18n.quotaWeeklyWindow, localization.defaults.quotaWeeklyWindow)
+      : formatTemplate(getSafeUiText(i18n.quotaHoursWindow, localization.defaults.quotaHoursWindow), getUsageNumber(5));
+    return {
+      label: formatTurnQuotaLabel(window),
+      ...(credits ? { kind: "credits" } : { windowMinutes: minutes }),
+      remainingText: getSafeUiText(i18n.quotaRemainingUnavailable, localization.defaults.quotaRemainingUnavailable),
+      unavailable: true,
+      recordedValue: "",
+      resetValue: "",
+    };
+  }
+
+  // Normalize only valid recorded timestamps; never substitute the viewing time.
+  function parseTurnQuotaTimestamp(timestampIso) {
+    if (typeof timestampIso !== "string" || timestampIso.length > 128) return null;
+    const value = timestampIso.trim();
+    if (!value) return null;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
+  function formatTurnQuotaRecorded(timestampIso) {
+    const ms = parseTurnQuotaTimestamp(timestampIso);
+    return ms === null ? "" : formatIsoYmdHms(new Date(ms).toISOString());
+  }
+
+  function formatTurnQuotaReset(limit, timestampIso) {
+    if (!limit || typeof limit !== "object" || Array.isArray(limit)) return "";
+    let ms = null;
+    if (Number.isSafeInteger(limit.resetsAt) && limit.resetsAt >= 0) {
+      const absolute = limit.resetsAt * 1000;
+      if (Number.isFinite(new Date(absolute).getTime())) ms = absolute;
+    }
+    if (ms === null && Number.isSafeInteger(limit.resetsInSeconds) && limit.resetsInSeconds >= 0) {
+      const recordedMs = parseTurnQuotaTimestamp(timestampIso);
+      if (recordedMs !== null) {
+        const relative = recordedMs + limit.resetsInSeconds * 1000;
+        if (Number.isFinite(new Date(relative).getTime())) ms = relative;
+      }
+    }
+    if (ms === null) return "";
+    return formatIsoYmdHms(new Date(ms).toISOString());
+  }
+
+  function buildTurnQuotaTooltipSections(entries) {
+    if (!Array.isArray(entries)) return [];
+    const recordedLabel = getSafeUiText(i18n.quotaRecordedAt, localization.defaults.quotaRecordedAt);
+    const resetLabel = getSafeUiText(i18n.quotaResetAt, localization.defaults.quotaResetAt);
+    const unavailableValue = getSafeUiText(i18n.quotaUnavailableValue, localization.defaults.quotaUnavailableValue);
+    const unavailableDescription = getSafeUiText(i18n.quotaUnavailable, localization.defaults.quotaUnavailable);
+    return entries.map((entry) => ({
+      heading: entry.label + (entry.unavailable ? unavailableDescription : entry.remainingText),
+      rows: [
+        { label: recordedLabel, value: entry.recordedValue || unavailableValue,
+          descriptionValue: entry.recordedValue || unavailableDescription },
+        ...(entry.kind === "credits" ? [] : [
+          { label: resetLabel, value: entry.resetValue || unavailableValue,
+            descriptionValue: entry.resetValue || unavailableDescription },
+        ]),
+      ],
+    }));
+  }
+
+  function renderTurnQuotaGroup(turnId, descriptionOwner, ownerFocusable) {
+    if (turnQuotaWindows.length === 0 || !isTurnTimelineEnabled() || model?.meta?.historySource !== "codex" ||
+      !currentTurnSummaryById.has(turnId)) return null;
+    const allEntries = currentTurnQuotaById.get(turnId);
+    const entries = selectTurnQuotaEntries(allEntries, turnQuotaWindows);
+    if (entries.length === 0) return null;
+    const group = el("span", { className: "turnQuotaGroup" +
+      (entries.some((entry) => entry.kind === "credits") ? " turnQuotaGroup-hasCredits" : "") });
+    const sections = buildTurnQuotaTooltipSections(entries);
+    const descriptionJoin = getSafeUiText(i18n.quotaDescriptionJoin, localization.defaults.quotaDescriptionJoin);
+    const joinDescriptions = (parts) => parts.reduce((text, part, index) =>
+      index === 0 ? part : formatTemplate(descriptionJoin, text, part), "");
+    const focusOwner = ownerFocusable && descriptionOwner instanceof HTMLElement ? descriptionOwner : null;
+    const descriptions = sections.map((section) => joinDescriptions([section.heading,
+      ...section.rows.map((row) => row.label + " " + row.descriptionValue)]));
+    for (const [index, entry] of entries.entries()) {
+      const spanSections = [sections[index]];
+      const section = spanSections[0];
+      const span = el("span", { className: "turnQuota" });
+      span.append(el("span", { className: "turnQuotaWindow", textContent: entry.label }),
+        el("span", { className: "turnQuotaRemaining", textContent: entry.remainingText }));
+      // Keep decorative separators with the preceding item when the group wraps.
+      if (index < entries.length - 1) {
+        const separator = el("span", { className: "turnQuotaSeparator", textContent: " / " });
+        separator.setAttribute("aria-hidden", "true");
+        span.appendChild(separator);
+      }
+      span.setAttribute("role", "group");
+      span.setAttribute("aria-label", section.heading);
+      const id = "turn-quota-description-" + (++turnQuotaDescriptionSequence);
+      const description = el("span", { className: "turnQuotaDescription", id,
+        textContent: joinDescriptions(spanSections.map((part) => joinDescriptions([
+          ...(spanSections.length > 1 ? [part.heading] : []),
+          ...part.rows.map((row) => row.label + " " + row.descriptionValue),
+        ]))) });
+      span.setAttribute("aria-describedby", id);
+      if (!focusOwner) span.tabIndex = 0;
+      group.appendChild(span);
+      group.appendChild(description);
+      bindTurnQuotaTooltip(span, spanSections, { hover: true, focus: !focusOwner, focusOwner, showHeadings: spanSections.length > 1 });
+    }
+    if (focusOwner) {
+      const id = "turn-quota-description-" + (++turnQuotaDescriptionSequence);
+      const description = el("span", { className: "turnQuotaDescription", id,
+        textContent: joinDescriptions(descriptions) });
+      group.appendChild(description);
+      const existing = (focusOwner.getAttribute("aria-describedby") || "").trim().split(/\s+/u).filter(Boolean);
+      focusOwner.setAttribute("aria-describedby", [...new Set([...existing, id])].join(" "));
+      bindTurnQuotaTooltip(focusOwner, sections, { hover: false, focus: true, showHeadings: sections.length > 1 });
+    }
+    return group;
+  }
+
+  function renderTurnCounts(turn, turnId, extraClass, descriptionOwner, ownerFocusable = false) {
+    const counts = buildTurnEndCounts(turn);
+    const completed = normalizeTurnDisplayStatus(turn?.status) === "completed";
+    const quota = completed ? renderTurnQuotaGroup(turnId, descriptionOwner, ownerFocusable && canCollapseTurn(turn, turnId)) : null;
+    if (!counts.text && !quota) return null;
+    const countsEl = el("div", { className: "turnMarkerCounts" + (extraClass ? " " + extraClass : "") });
+    if (counts.tooltip) {
+      countsEl.title = counts.tooltip;
+      countsEl.setAttribute("aria-label", `${counts.text}. ${counts.tooltip}`);
+    }
+    if (!quota) {
+      countsEl.textContent = counts.text;
+      return countsEl;
+    }
+    countsEl.classList.add("turnMarkerCounts-hasQuota");
+    if (counts.text) {
+      countsEl.appendChild(el("span", { className: "turnMarkerCountsText", textContent: counts.text }));
+      countsEl.appendChild(el("span", { className: "turnMarkerQuotaSeparator", textContent: " / " }));
+    }
+    countsEl.appendChild(quota);
+    return countsEl;
   }
 
   function normalizeCount(value) {
@@ -10595,7 +11713,7 @@
       .map((element) => {
         const itemIndex = Number(element.dataset.itemIndex);
         const item = Number.isFinite(itemIndex) ? model.items[itemIndex] : null;
-        if (!isStickyUserTurnStart(item)) return null;
+        if (!isStickyUserTurnStart(item) || isClaudeCompactSummary(item)) return null;
         const messageIndex = getStickyUserMessageIndex(item);
         const stickyKey = getStickyUserKey(item, itemIndex);
         return { element, item, itemIndex, messageIndex, stickyKey };
@@ -10807,13 +11925,106 @@
     return `${text.slice(0, Math.max(0, max - 3))}...`;
   }
 
+  function appendEmptyTimelineCard(notice) {
+    const card = el("div", { className: "timelineEmptyCard" });
+    card.dataset.pageSearchIgnore = "true";
+    const message = el("div", { className: "timelineEmptyCardMessage" });
+    message.setAttribute("role", "status");
+    const messageKey = notice?.headingKey ?? "timelineNoInfo";
+    message.appendChild(el(notice ? "h2" : "p", {
+      textContent: getSafeUiText(i18n[messageKey], localization.defaults[messageKey]),
+    }));
+    if (notice?.describeEnvironment) {
+      message.appendChild(el("p", {
+        textContent: getSafeUiText(i18n.timelineEnvironmentHint, localization.defaults.timelineEnvironmentHint),
+      }));
+    }
+    card.appendChild(message);
+    if (notice) {
+      const button = el("button", {
+        className: "timelineEmptyCardButton",
+        type: "button",
+        textContent: getSafeUiText(i18n.detailsOff, localization.defaults.detailsOff),
+      });
+      button.addEventListener("click", () => {
+        // Keep keyboard focus on the details control when this card disappears.
+        btnToggleDetails.focus({ preventScroll: true });
+        toggleDetails();
+      });
+      card.appendChild(button);
+    }
+    timelineEl.appendChild(card);
+  }
+
+  function getDetailsOnlyTimelineNotice(items) {
+    let headingKey;
+    let describeEnvironment = false;
+    for (const item of items) {
+      const nextHeadingKey = getDetailsOnlyTimelineHeading(item);
+      if (!nextHeadingKey) continue;
+      if (nextHeadingKey === "timelineDetailsHeading" || (headingKey && headingKey !== nextHeadingKey)) {
+        return { headingKey: "timelineDetailsHeading" };
+      }
+      headingKey = nextHeadingKey;
+      if (!describeEnvironment && item.type === "message" && item.isCodexEnvironmentContext === true && typeof item.text === "string") {
+        const cwd = /<cwd>([^<]*)<\/cwd>/iu.exec(item.text)?.[1].trim();
+        const shell = /<shell>([^<]*)<\/shell>/iu.exec(item.text)?.[1].trim();
+        describeEnvironment = !!cwd && !!shell;
+      }
+    }
+    return headingKey ? { headingKey, describeEnvironment } : null;
+  }
+
+  function getDetailsOnlyTimelineHeading(item) {
+    // Inspect the summary model without rendering details or requesting their deferred payloads.
+    switch (item?.type) {
+      case "message": {
+        if (canRenderMessage(item)) return null;
+        const hasDetails = (
+          item.codexAnswerRestricted === true ||
+          (typeof item.text === "string" && item.text.trim().length > 0) ||
+          getMessageAttachments(item).length > 0 ||
+          (item.role === "user" && getCodexQuestionReplies(item).length > 0)
+        );
+        if (!hasDetails) return null;
+        return item.isCodexEnvironmentContext === true ? "timelineEnvironmentHeading" : "timelineDetailsHeading";
+      }
+      case "tool":
+        return !shouldRenderToolCard(item) && (item.hasDisplayableDetails === true ||
+          [item.name, item.argumentsText, item.outputText].some(value => typeof value === "string" && value.trim().length > 0))
+          ? "timelineToolHeading" : null;
+      case "usage": {
+        const { usage, totalUsage, rateLimits } = item;
+        if (usage && typeof usage === "object" && !Array.isArray(usage) && Object.values(usage).some(Number.isFinite)) return "timelineUsageHeading";
+        // Per-message usage can be unavailable while the cumulative usage or rate limit is still recorded.
+        const hasDetails = [item.modelContextWindow, totalUsage?.inputTokens, totalUsage?.outputTokens, totalUsage?.totalTokens].some(Number.isFinite) ||
+          [item.model, item.serviceTier, item.speed, item.stopReason, rateLimits?.planType, rateLimits?.reachedType].some(normalizeUsageText) ||
+          !!(formatRateLimit(rateLimits?.primary, "hours") || formatRateLimit(rateLimits?.secondary, "days"));
+        return hasDetails ? "timelineUsageHeading" : null;
+      }
+      case "environment":
+        return typeof item.gitDirty === "boolean" || [item.cwd, item.gitBranch, item.gitCommit].some(normalizeUsageText)
+          ? "timelineEnvironmentHeading" : null;
+      case "note": {
+        if (item.alwaysVisible === true) return null;
+        const content = getNoteContent(item);
+        const hasDetails = content && [content.title, content.text].some(value => typeof value === "string" && value.trim().length > 0);
+        return hasDetails ? "timelineDetailsHeading" : null;
+      }
+      default:
+        return null;
+    }
+  }
+
   function renderItem(item, itemIndex) {
     const cardKey = buildTimelineCardKey(item, itemIndex);
     const itemType = item && typeof item.type === "string" ? item.type : "note";
     let rendered = null;
     if (item.type === "message") rendered = renderMessage(item, cardKey, itemIndex);
     else if (item.type === "claudeProgress") rendered = renderClaudeProgress(item, cardKey, itemIndex);
+    else if (item.type === "antigravityProgress") rendered = renderAntigravityProgress(item, cardKey, itemIndex);
     else if (item.type === "claudeQueuedInput") rendered = renderClaudeQueuedInput(item, cardKey);
+    else if (item.type === "claudeVoiceCall") rendered = renderClaudeVoiceCall(item, cardKey);
     else if (item.type === "crossSessionMessage" || item.type === "taskNotification" || item.type === "systemReminder") rendered = renderCrossSessionMessage(item, cardKey);
     else if (item.type === "protocolContext") rendered = renderProtocolContext(item, cardKey);
     else if (item.type === "patchGroup") rendered = renderPatchGroup(item, itemIndex, cardKey);
@@ -10853,7 +12064,7 @@
     }
 
     const startedAt = performance.now();
-    timeGuideItems = Array.from(timelineEl.querySelectorAll("[data-item-index]"))
+    timeGuideItems = Array.from(timelineEl.querySelectorAll("[data-item-index]:not(.antigravityTurnChangesRow)"))
       .filter((element) => element instanceof HTMLElement)
       .map((element, index) => {
         const itemIndex = Number(element.dataset.itemIndex);
@@ -10867,7 +12078,7 @@
           timestampIso,
           title: [buildTimeGuideItemTitle(item, Number.isFinite(itemIndex) ? itemIndex : index),
             nativeBookmarkedKeys.has(getItemBookmarkKey(item)) ? getSafeUiText(i18n.nativeBookmarkTooltip, localization.defaults.nativeBookmarkTooltip) : ""].filter(Boolean).join(" · "),
-          role: item?.type === "claudeQueuedInput" ? "user" : item && item.type === "message" ? getMessageRole(item) : "",
+          role: item?.type === "claudeQueuedInput" || item?.type === "antigravityProgress" && item.kind === "queuedInput" ? "user" : item && item.type === "message" ? getMessageRole(item) : "",
           attachmentKind: item && item.type === "message" ? getTimeGuideAttachmentKind(getMessageAttachments(item)) : "",
           bookmarked: isItemBookmarked(item),
           nativeBookmarked: nativeBookmarkedKeys.has(getItemBookmarkKey(item)),
@@ -10896,8 +12107,11 @@
       getTimeZone,
       getAriaLabel: () => getSafeUiText(i18n.timeGuideDates, localization.defaults.timeGuideDates),
       getItems: getTimeGuideItems,
+      getPositionElement: getAntigravityEditPositionElement,
       onActivatePeriod: (period) => {
         if (period && period.role === "user") suppressStickyUserUntilUserScroll();
+        setClaudeVoiceCallExpanded(period?.targetElement?.closest(".claudeVoiceCallCard")?.querySelector("details"), true);
+        openAntigravityEditRecords(period?.targetElement);
       },
     });
     return timeGuide;
@@ -10991,7 +12205,9 @@
   function buildTimeGuideItemTitle(item, itemIndex) {
     if (!item || typeof item !== "object") return "";
     if (item.type === "claudeProgress") return getClaudeProgressTitle(item);
+    if (item.type === "antigravityProgress") return getAntigravityProgressTitle(item);
     if (item.type === "claudeQueuedInput") return i18n.claudeQueuedInput;
+    if (item.type === "claudeVoiceCall") return i18n.claudeVoiceCallTitle;
     if (item.type === "message") {
       const role = item.role === "user" || item.role === "assistant" || item.role === "developer" ? item.role : "message";
       const messageIndex = typeof item.messageIndex === "number" ? `#${item.messageIndex}` : "";
@@ -11028,6 +12244,107 @@
 
   function normalizeClaudeProgressId(value) {
     return typeof value === "string" && /^cp-[a-f0-9]{32}$/.test(value) ? value : "";
+  }
+
+  function normalizeAntigravityProgressId(value) {
+    return typeof value === "string" && /^ag-[a-f0-9]{32}$/.test(value) ? value : "";
+  }
+
+  function normalizeSourceProgressId(value) {
+    return normalizeClaudeProgressId(value) || normalizeAntigravityProgressId(value) || normalizeClaudeTranscriptNoticeId(value);
+  }
+
+  function normalizeClaudeTranscriptNoticeId(value) {
+    return typeof value === "string" && /^cn-[a-f0-9]{32}$/u.test(value) ? value : "";
+  }
+
+  function getAntigravityProgressTitle(item) {
+    return item.kind === "queuedInput" ? i18n.antigravityProgressQueued
+      : item.kind === "redactedThinking" ? i18n.antigravityProgressRedacted : i18n.antigravityProgressThinking;
+  }
+
+  function setAntigravityThinkingExpanded(details, expanded) {
+    if (!(details instanceof HTMLDetailsElement) || !timelineEl.contains(details)) return false;
+    const card = details.closest(".antigravityProgressCard");
+    const id = normalizeAntigravityProgressId(card?.dataset.progressId);
+    if (!id || card.dataset.sessionKey !== antigravityProgressSessionKey) return false;
+    details.open = expanded;
+    if (expandedAntigravityProgressIds.has(id) === expanded) return false;
+    if (expanded) expandedAntigravityProgressIds.add(id); else expandedAntigravityProgressIds.delete(id);
+    persistRestoreState(); return true;
+  }
+
+  function renderAntigravityProgress(item, cardKey, itemIndex) {
+    if (!normalizeAntigravityProgressId(item.progressId) || typeof item.body !== "string"
+      || !["thinking", "redactedThinking", "queuedInput"].includes(item.kind)
+      || item.kind !== "redactedThinking" && !item.body.trim()) return null;
+    const role = item.kind === "queuedInput" ? "user" : "assistant";
+    const row = el("div", { className: `row ${role} antigravityProgress` });
+    const card = el("div", { className: `bubble ${role} antigravityProgressCard`, role: "group" });
+    const title = getAntigravityProgressTitle(item);
+    card.dataset.progressId = item.progressId; card.dataset.sessionKey = antigravityProgressSessionKey;
+    card.setAttribute("aria-label", title); applyTimelineCardWidthState(card, cardKey); applyBookmarkMetadata(card, item);
+    const header = el("div", { className: "metaLine" }), tags = el("div", { className: "metaTags" });
+    tags.dataset.pageSearchIgnore = "true";
+    if (item.kind !== "thinking") tags.appendChild(el("span", { className: "tag", textContent: title }));
+    if (item.timestampIso) tags.appendChild(el("span", { className: "tag", textContent: formatIsoYmdHms(item.timestampIso) }));
+    header.appendChild(tags);
+    const actions = el("div", { className: "cardHeaderActions" }); appendBookmarkButton(actions, item);
+    if (item.body) {
+      const copy = el("button", { type: "button", className: "iconBtn", title: i18n.copyMessageTooltip });
+      copy.setAttribute("aria-label", i18n.copyMessageTooltip); copy.innerHTML = COPY_ICON_SVG;
+      copy.addEventListener("click", () => vscode.postMessage({ type: "copy", text: item.body })); actions.appendChild(copy);
+    }
+    actions.appendChild(createTimelineCardWidthButton(cardKey, card)); header.appendChild(actions); card.appendChild(header);
+    const body = el("div", { className: "messageBodyContent antigravityProgressBody" });
+    // Queued input is plain text; only verified visible thinking uses the standard safe Markdown renderer.
+    if (role === "user") body.textContent = item.body;
+    else if (item.body) { body.classList.add("markdown"); renderAssistantMarkdownInto(body, item.body, { cardKey, cardNumber: itemIndex + 1 }); }
+    if (item.kind === "thinking") {
+      const details = el("details", { className: "antigravityThinking" }), summary = el("summary", { textContent: title });
+      details.open = expandedAntigravityProgressIds.has(item.progressId);
+      const update = expanded => { if (setAntigravityThinkingExpanded(details, expanded)) schedulePageSearchRefresh({ preserveIndex: true, reveal: false }); };
+      summary.addEventListener("click", event => { if (!event.defaultPrevented) { event.preventDefault(); update(!details.open); } });
+      details.append(summary, body); details.addEventListener("toggle", () => update(details.open)); card.appendChild(details);
+    } else if (item.body) card.appendChild(body);
+    row.appendChild(card); return row;
+  }
+
+  function revealSourceProgress(progressId) {
+    if (normalizeClaudeTranscriptNoticeId(progressId)) { revealClaudePluginNote(progressId); return; }
+    if (!normalizeAntigravityProgressId(progressId)) { revealClaudeProgress(progressId); return; }
+    if (!model) return;
+    const index = model.items.findIndex(item => item.type === "antigravityProgress" && item.progressId === progressId);
+    if (index < 0) return;
+    expandedAntigravityProgressIds.add(progressId); ensureTurnExpandedForReveal(getTurnIdForItemIndex(index), { render: false }); render();
+    const card = timelineEl.querySelector(`[data-progress-id="${progressId}"]`);
+    if (card) { clearHighlights(); card.classList.add("highlight"); card.scrollIntoView({ block: "center" }); persistRestoreState(); }
+  }
+
+  function revealClaudePluginNote(noticeId) {
+    const index = model?.items?.findIndex(item => item.type === "note" &&
+      item.claudeNotice?.kind === "pluginNote" && item.claudeNotice.id === noticeId) ?? -1;
+    if (index < 0) return;
+    const revealRequiresDetails = !showDetails;
+    if (revealRequiresDetails) {
+      withPageSearchContentMutation(() => { showDetails = true; return true; });
+      syncPageSearchRoleFilters({ reset: false });
+      updateToolbar();
+    }
+    ensureTurnExpandedForReveal(getTurnIdForItemIndex(index), { render: false });
+    render();
+    const card = timelineEl.querySelector(`[data-progress-id="${noticeId}"]`);
+    if (!card) return;
+    clearHighlights();
+    card.classList.add("highlight");
+    card.scrollIntoView({ block: "center" });
+    if (revealRequiresDetails && !detailsLoaded) {
+      // Retain this card as the visual anchor while the full model is loaded.
+      const anchor = captureTimelineScrollAnchorFromElement(card);
+      pendingDetailScrollAnchor = anchor ? { ...anchor, targetShowDetails: true } : null;
+    }
+    persistRestoreState();
+    if (revealRequiresDetails) requestFullDetailsIfNeeded({ restoreByCard: true });
   }
 
   function getClaudeProgressTitle(item) {
@@ -11344,7 +12661,7 @@
 
     if (showDetails) {
       const details = el("div", { className: "systemEventDetails" });
-      appendUsageDetail(details, i18n.systemEventDetailReason || localization.defaults.systemEventDetailReason, normalizeUsageText(item && item.reason));
+      appendUsageDetail(details, i18n.systemEventDetailReason || localization.defaults.systemEventDetailReason, getSystemEventReasonText(item));
       appendUsageDetail(
         details,
         i18n.systemEventDetailDuration || localization.defaults.systemEventDetailDuration,
@@ -11469,6 +12786,14 @@
     if (item && item.kind === "localCommandOutput") {
       return getSafeUiText(i18n.systemEventLocalCommandTitle, localization.defaults.systemEventLocalCommandTitle);
     }
+    if (item && item.kind === "requestInterrupted" && item.source === "claude") {
+      if (item.reason === "sessionEnded") {
+        return getSafeUiText(i18n.systemEventSessionEndedTitle, localization.defaults.systemEventSessionEndedTitle);
+      }
+      if (item.reason === "agentProcessEnded") {
+        return getSafeUiText(i18n.systemEventAgentProcessEndedTitle, localization.defaults.systemEventAgentProcessEndedTitle);
+      }
+    }
     if (item && item.kind === "requestInterrupted" && item.scope === "toolUse") {
       return getSafeUiText(i18n.systemEventInterruptedToolUseTitle, localization.defaults.systemEventInterruptedToolUseTitle);
     }
@@ -11480,9 +12805,99 @@
 
   function getSystemEventDescriptionText(item) {
     if (item && item.kind === "requestInterrupted") {
+      if (item.source === "claude") {
+        if (item.reason === "sessionEnded") {
+          return getSafeUiText(i18n.systemEventSessionEndedDescription, localization.defaults.systemEventSessionEndedDescription);
+        }
+        if (item.reason === "agentProcessEnded") {
+          return getSafeUiText(i18n.systemEventAgentProcessEndedDescription, localization.defaults.systemEventAgentProcessEndedDescription);
+        }
+        if (item.reason !== undefined) {
+          return getSafeUiText(i18n.systemEventInterruptedGenericDescription, localization.defaults.systemEventInterruptedGenericDescription);
+        }
+      }
       return getSafeUiText(i18n.systemEventInterruptedDescription, localization.defaults.systemEventInterruptedDescription);
     }
     return "";
+  }
+
+  function getSystemEventReasonText(item) {
+    if (item && item.kind === "requestInterrupted" && item.source === "claude") {
+      // Claude reasons are protocol identifiers, never arbitrary presentation text.
+      if (item.reason === "sessionEnded") {
+        return getSafeUiText(i18n.systemEventSessionEndedReason, localization.defaults.systemEventSessionEndedReason);
+      }
+      if (item.reason === "agentProcessEnded") {
+        return getSafeUiText(i18n.systemEventAgentProcessEndedReason, localization.defaults.systemEventAgentProcessEndedReason);
+      }
+      return "";
+    }
+    return normalizeUsageText(item && item.reason);
+  }
+
+  function normalizeClaudeVoiceCallId(value) {
+    return typeof value === "string" && /^cv-[a-f0-9]{32}$/.test(value) ? value : "";
+  }
+
+  function setClaudeVoiceCallExpanded(details, expanded) {
+    if (!(details instanceof HTMLDetailsElement) || !timelineEl.contains(details)) return false;
+    const id = normalizeClaudeVoiceCallId(details.closest(".claudeVoiceCallCard")?.dataset.voiceCallId);
+    if (!id) return false;
+    details.open = expanded;
+    if (expandedClaudeVoiceCallIds.has(id) === expanded) return false;
+    if (expanded) expandedClaudeVoiceCallIds.add(id);
+    else expandedClaudeVoiceCallIds.delete(id);
+    persistRestoreState();
+    updateTimeGuide({ afterPaint: true, rebuildItems: true });
+    return true;
+  }
+
+  function renderClaudeVoiceCall(item, cardKey) {
+    if (item.source !== "claude" || !normalizeClaudeVoiceCallId(item.voiceCallId) || typeof item.body !== "string") return null;
+    const row = el("div", { className: "row protocolContext claudeVoiceCall" });
+    const card = el("div", { className: "protocolContextCard claudeVoiceCallCard", role: "group", "aria-label": i18n.claudeVoiceCallTitle });
+    card.dataset.voiceCallId = item.voiceCallId;
+    applyTimelineCardWidthState(card, cardKey);
+    applyBookmarkMetadata(card, item);
+    if (Number.isSafeInteger(item.messageIndex) && item.messageIndex > 0) {
+      card.id = `msg-${item.messageIndex}`;
+      card.dataset.messageIndex = String(item.messageIndex);
+    }
+    const details = el("details", { className: "protocolContextDetails claudeVoiceCallDetails" });
+    details.open = expandedClaudeVoiceCallIds.has(item.voiceCallId);
+    const summary = el("summary", { className: "protocolContextSummary", "data-page-search-ignore": "true" });
+    const heading = el("span", { className: "protocolContextSummaryText" });
+    heading.appendChild(el("span", { className: "protocolContextTitle", textContent: i18n.claudeVoiceCallTitle }));
+    heading.appendChild(el("span", { className: "protocolContextDescription", textContent: i18n.claudeVoiceCallDescription }));
+    if (item.timestampIso) heading.appendChild(el("span", { className: "tag", textContent: formatIsoYmdHms(item.timestampIso) }));
+    summary.appendChild(heading);
+    summary.addEventListener("click", event => {
+      if (event.defaultPrevented) return;
+      event.preventDefault();
+      if (setClaudeVoiceCallExpanded(details, !details.open)) schedulePageSearchRefresh({ preserveIndex: true, reveal: false });
+    });
+    details.addEventListener("toggle", () => setClaudeVoiceCallExpanded(details, details.open));
+    let text = item.body.slice(0, 64000);
+    if (/[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
+    const body = el("pre", { className: "protocolContextBody claudeVoiceCallBody",
+      textContent: item.invalidContent === true || !text.trim() ? i18n.claudeVoiceCallUnavailable : text });
+    if (item.invalidContent === true || !text.trim()) body.dataset.pageSearchIgnore = "true";
+    details.append(summary, body);
+    if (item.truncated === true || item.body.length > text.length) details.appendChild(el("p", {
+      textContent: i18n.crossSessionMessageTruncated, "data-page-search-ignore": "true" }));
+    card.appendChild(details);
+    const actions = el("div", { className: "protocolContextActions", "data-page-search-ignore": "true" });
+    appendBookmarkButton(actions, item);
+    if (item.invalidContent !== true && text.trim()) {
+      const copy = el("button", { type: "button", className: "iconBtn", title: i18n.copyMessageTooltip, "aria-label": i18n.copyMessageTooltip });
+      copy.innerHTML = COPY_ICON_SVG;
+      copy.addEventListener("click", () => vscode.postMessage({ type: "copy", text }));
+      actions.appendChild(copy);
+    }
+    actions.appendChild(createTimelineCardWidthButton(cardKey, card));
+    card.appendChild(actions);
+    row.appendChild(card);
+    return row;
   }
 
   function renderProtocolContext(item, cardKey) {
@@ -11550,6 +12965,7 @@
   function renderMessage(item, cardKey, itemIndex) {
     const role = item.role === "user" || item.role === "assistant" || item.role === "developer" ? item.role : "assistant";
     if (role !== "assistant" && !showDetails && item.isContext) return null;
+    const compactSummary = isClaudeCompactSummary(item);
 
     const textToRender = getMessageTextToRender(item, role);
     const questionReplies = role === "user" ? getCodexQuestionReplies(item) : [];
@@ -11575,7 +12991,9 @@
     const metaLine = el("div", { className: "metaLine" });
     const metaTags = el("div", { className: "metaTags" });
     const roleTag = el("span", { className: "tag" });
-    roleTag.textContent = role;
+    roleTag.textContent = compactSummary
+      ? getSafeUiText(i18n.claudeCompactSummary, localization.defaults.claudeCompactSummary)
+      : role;
     metaTags.appendChild(roleTag);
     if (role === "user" && item.isTerminalInput === true) {
       const terminalInputTag = el("span", {
@@ -11590,7 +13008,7 @@
       indexTag.textContent = `#${item.messageIndex}`;
       metaTags.appendChild(indexTag);
     }
-    if (item.isContext) {
+    if (item.isContext && !compactSummary) {
       const ctxTag = el("span", { className: "tag context" });
       ctxTag.textContent = i18n.contextTag || localization.defaults.contextTag;
       metaTags.appendChild(ctxTag);
@@ -11998,7 +13416,9 @@
     if (typeof value !== "number" || !Number.isFinite(value)) return "";
     const ms = value * 1000;
     if (!Number.isFinite(ms)) return "";
-    return formatIsoYmdHms(new Date(ms).toISOString());
+    const date = new Date(ms);
+    if (!Number.isFinite(date.getTime())) return "";
+    return formatIsoYmdHms(date.toISOString());
   }
 
   function formatDurationSeconds(value) {
@@ -13043,6 +14463,7 @@
   function openImagePreview(images, index) {
     const previewImages = Array.isArray(images) ? images.filter(canPreviewImage).map(toPreviewImage) : [];
     if (previewImages.length === 0) return;
+    hideTurnQuotaTooltip();
     if (isMermaidPaneOpen()) closeMermaidPane({ restoreFocus: false });
     const safeIndex = Number.isFinite(index)
       ? Math.min(previewImages.length - 1, Math.max(0, Math.floor(index)))
@@ -13375,6 +14796,199 @@
     if (target) target.scrollIntoView({ block: "nearest" });
   }
 
+  function getAntigravityChangedFileCountText(count, incomplete) {
+    const key = incomplete ? "antigravityFilesKnown" : count === 1 ? "antigravityFileChanged" : "antigravityFilesChanged";
+    return formatTemplate(getSafeUiText(i18n[key], localization.defaults[key]), normalizeCount(count));
+  }
+
+  function getAntigravityEditPositionElement(element) {
+    if (!(element instanceof HTMLElement)) return element;
+    const disclosure = element.closest("details.antigravityEditRecords:not([open])");
+    return disclosure?.querySelector(":scope > summary") ?? element;
+  }
+
+  function openAntigravityEditRecords(element) {
+    if (!(element instanceof HTMLElement)) return;
+    const records = element.closest("details.antigravityEditRecords");
+    if (records instanceof HTMLDetailsElement && !records.open) {
+      expandedAntigravityEditRecords.add(records.dataset.changeId);
+      records.open = true;
+    }
+  }
+
+  function prepareAntigravityTurnChanges(items) {
+    const cardsByAnchor = new Map();
+    const recordsByIndex = new Map();
+    if (model?.meta?.historySource !== "antigravity" || !Array.isArray(model.antigravityTurnFileChanges)) return { cardsByAnchor, recordsByIndex };
+    for (const changes of model.antigravityTurnFileChanges.slice(0, 1000)) {
+      if (!changes || typeof changes.id !== "string" || !/^ag-turn-[a-f0-9]{32}$/.test(changes.id) ||
+          !Number.isSafeInteger(changes.afterItemIndex) || !items[changes.afterItemIndex] || cardsByAnchor.has(changes.afterItemIndex) ||
+          !Array.isArray(changes.files) || !changes.files.length || changes.files.length > 200 || !Array.isArray(changes.editItemIndices)) continue;
+      const indices = changes.editItemIndices.filter(index => Number.isSafeInteger(index) && items[index]?.type === "patchGroup" && !recordsByIndex.has(index));
+      const card = renderAntigravityTurnChanges(changes, indices.length);
+      cardsByAnchor.set(changes.afterItemIndex, { id: changes.id, row: card.row });
+      for (const index of indices) recordsByIndex.set(index, card.records);
+    }
+    return { cardsByAnchor, recordsByIndex };
+  }
+
+  function renderAntigravityTurnChanges(changes, recordCount) {
+    const row = el("div", { className: "row tool antigravityTurnChangesRow" });
+    row.dataset.cardKey = "antigravity-turn-files:" + changes.id;
+    row.dataset.itemType = "antigravityTurnFileChanges";
+    row.dataset.itemIndex = String(changes.afterItemIndex);
+    const card = el("div", { className: "bubble tool toolCard toolCard-kind-edit antigravityTurnChangesCard" });
+    const temporary = pageSearchTemporaryPatchGroupExpansionActive;
+    const header = el("div", { className: "toolCardHeader antigravityTurnChangesHeader" });
+    header.appendChild(renderPatchGroupTitle(changes.countIncomplete
+      ? getAntigravityChangedFileCountText(changes.files.length, true)
+      : getPatchFilesEditedTitle(changes.files.length)));
+    const actions = el("div", { className: "toolCardHeaderActions patchGroupHeaderActions" });
+    const totals = el("span", { className: "patchGroupSummary" });
+    if (changes.stats) {
+      totals.append(renderSignedCountBadge(changes.stats.added, "add"), renderSignedCountBadge(changes.stats.removed, "remove"));
+    } else {
+      totals.textContent = getSafeUiText(i18n.antigravityDiffTotalsUnknown, localization.defaults.antigravityDiffTotalsUnknown);
+    }
+    actions.appendChild(totals);
+    header.appendChild(actions);
+    card.appendChild(header);
+    if (changes.running) {
+      card.appendChild(el("div", { className: "toolCardSecondary",
+        textContent: getSafeUiText(i18n.antigravityDiffRunning, localization.defaults.antigravityDiffRunning) }));
+    }
+    card.appendChild(renderAntigravityTurnFileList(changes, temporary));
+    let records;
+    if (recordCount) {
+      records = el("details", { className: "antigravityEditRecords" });
+      records.dataset.changeId = changes.id;
+      records.open = temporary || expandedAntigravityEditRecords.has(changes.id);
+      records.appendChild(el("summary", { textContent: formatTemplate(
+        getSafeUiText(i18n.antigravityEditRecords, localization.defaults.antigravityEditRecords), recordCount) }));
+      records.addEventListener("toggle", () => {
+        if (!records.isConnected) return;
+        if (!temporary) {
+          if (records.open) expandedAntigravityEditRecords.add(changes.id);
+          else expandedAntigravityEditRecords.delete(changes.id);
+          persistRestoreState();
+        }
+        updateTimeGuide({ afterPaint: true });
+      });
+      card.appendChild(records);
+    }
+    row.appendChild(card);
+    return { row, records };
+  }
+
+  function renderAntigravityTurnFileList(changes, temporary) {
+    const wrap = el("div", { className: "patchGroupCompactSummary" });
+    const list = el("div", { className: "patchGroupFileList antigravityTurnFiles", id: changes.id + "-files" });
+    const toggle = !temporary && changes.files.length > PATCH_GROUP_FILE_PREVIEW_COUNT
+      ? el("button", { type: "button", className: "patchGroupFileToggle" })
+      : null;
+    const fileRows = changes.files.map(file => renderAntigravityTurnFile(changes.id, file, syncFileList));
+    list.append(...fileRows);
+    wrap.appendChild(list);
+
+    function syncFileList() {
+      const expanded = temporary || expandedAntigravityTurnFiles.has(changes.id);
+      const active = document.activeElement;
+      let remaining = 0;
+      let hideActiveFile = false;
+      for (const [index, file] of fileRows.entries()) {
+        const hidden = !expanded && index >= PATCH_GROUP_FILE_PREVIEW_COUNT && !file.open;
+        if (hidden) {
+          remaining += 1;
+          hideActiveFile ||= file.contains(active);
+        }
+        file.hidden = hidden;
+      }
+      if (!toggle) return;
+      toggle.hidden = !expanded && remaining === 0;
+      updatePatchGroupFileListToggle(toggle, expanded, remaining);
+      if (hideActiveFile && !toggle.hidden) toggle.focus({ preventScroll: true });
+      if (toggle.hidden && active === toggle) list.querySelector("details:not([hidden]) > summary")?.focus({ preventScroll: true });
+    }
+
+    if (toggle) {
+      toggle.setAttribute("aria-controls", list.id);
+      toggle.addEventListener("click", () => {
+        withPageSearchContentMutation(() => {
+          const expanded = expandedAntigravityTurnFiles.has(changes.id);
+          setStringSetPresence(expandedAntigravityTurnFiles, changes.id, !expanded);
+          syncFileList();
+          return true;
+        });
+        updateTimeGuide({ afterPaint: true });
+      });
+      wrap.appendChild(toggle);
+    }
+    syncFileList();
+    return wrap;
+  }
+
+  function renderAntigravityTurnFile(turnId, file, onToggle) {
+    const details = el("details", { className: "antigravityTurnFile" });
+    const key = turnId + "\n" + file.path;
+    const summary = el("summary", { className: "patchGroupFileRow", title: file.path });
+    const label = el("span", { className: "patchGroupFilePath" });
+    label.appendChild(el("bdi", { textContent: file.path }));
+    const counts = el("span", { className: "patchGroupFileCounts" });
+    const chevron = el("span", { className: "antigravityTurnFileChevron" });
+    chevron.setAttribute("aria-hidden", "true");
+    counts.append(renderSignedCountBadge(file.stats?.added, "add", !!file.stats),
+      renderSignedCountBadge(file.stats?.removed, "remove", !!file.stats), chevron);
+    summary.append(label, counts);
+    details.appendChild(summary);
+    function appendFileDiff() {
+      if (details.childElementCount > 1) return;
+      if (!file.rows?.length) {
+        const key = !file.stats ? "antigravityDiffUnknown" : file.rows ? "patchNoDiff" : "antigravityDiffLimited";
+        details.appendChild(el("div", { className: "toolCardSecondary",
+          textContent: getSafeUiText(i18n[key], localization.defaults[key]) }));
+        return;
+      }
+      const body = el("pre", { className: "antigravityTurnFileDiff" });
+      for (const line of file.rows) {
+        const kind = line.kind === "add" || line.kind === "delete" ? line.kind : "context";
+        const sign = kind === "add" ? "+" : kind === "delete" ? "-" : " ";
+        const item = el("span", { className: "antigravityDiffLine antigravityDiffLine-" + kind, textContent: sign + line.text });
+        if (line.noFinalNewline) item.appendChild(el("span", { className: "antigravityDiffNoFinalNewline",
+          textContent: getSafeUiText(i18n.antigravityDiffNoNewline, localization.defaults.antigravityDiffNoNewline) }));
+        body.appendChild(item);
+      }
+      details.appendChild(body);
+    }
+    details.open = expandedAntigravityDiffs.has(key);
+    if (details.open) appendFileDiff();
+    details.addEventListener("toggle", () => {
+      if (!details.isConnected || details.open === expandedAntigravityDiffs.has(key)) return;
+      if (details.open) {
+        expandedAntigravityDiffs.add(key);
+        appendFileDiff();
+      } else expandedAntigravityDiffs.delete(key);
+      onToggle();
+      bumpPageSearchContentRevision();
+      if (isPageSearchOpen()) schedulePageSearchRefresh({ preserveIndex: true, reveal: false });
+      updateTimeGuide({ afterPaint: true });
+    });
+    return details;
+  }
+
+  function getPatchFilesEditedTitle(count) {
+    return formatTemplate(
+      getSafeUiText(i18n.patchFilesEdited || i18n.patchGroupCount, localization.defaults.patchFilesEdited), count);
+  }
+
+  function renderPatchGroupTitle(text) {
+    const titleWrap = el("div", { className: "toolCardTitleWrap" });
+    const icon = el("span", { className: "toolCardIcon" });
+    icon.setAttribute("aria-hidden", "true");
+    icon.innerHTML = getToolIconSvg("edit");
+    titleWrap.append(icon, el("div", { className: "toolCardTitle", textContent: text }));
+    return titleWrap;
+  }
+
   function renderPatchGroup(item, itemIndex, cardKey) {
     const row = el("div", { className: "row tool" });
     const entries = Array.isArray(item.entries) ? item.entries : [];
@@ -13387,23 +15001,13 @@
     bubble.dataset.patchGroupIndex = String(itemIndex);
 
     const header = el("div", { className: "toolCardHeader" });
-    const titleWrap = el("div", { className: "toolCardTitleWrap" });
-    const icon = el("span", { className: "toolCardIcon", "aria-hidden": "true" });
-    icon.innerHTML = getToolIconSvg("edit");
-    titleWrap.appendChild(icon);
-
-    const title = el("div", { className: "toolCardTitle" });
-    title.textContent = item.incomplete ? i18n.patchGroupTitle : formatTemplate(
-      getSafeUiText(i18n.patchFilesEdited || i18n.patchGroupCount, localization.defaults.patchFilesEdited),
-      item.entryCount || (Array.isArray(item.entries) ? item.entries.length : 0),
-    );
-    titleWrap.appendChild(title);
-    header.appendChild(titleWrap);
+    header.appendChild(renderPatchGroupTitle(item.incomplete ? i18n.patchGroupTitle
+      : getPatchFilesEditedTitle(item.entryCount || entries.length)));
 
     const headerActions = el("div", { className: "toolCardHeaderActions patchGroupHeaderActions" });
     const badge = el("div", { className: "patchGroupSummary" });
-    badge.appendChild(renderSignedCountBadge(item.totalAdded, "add"));
-    badge.appendChild(renderSignedCountBadge(item.totalRemoved, "remove"));
+    badge.appendChild(renderSignedCountBadge(item.totalAdded, "add", item.statsAvailability?.added !== false));
+    badge.appendChild(renderSignedCountBadge(item.totalRemoved, "remove", item.statsAvailability?.removed !== false));
     headerActions.appendChild(badge);
 
     if (entries.length > 0 && normalizePatchGroupCardKey(cardKey)) {
@@ -13463,14 +15067,10 @@
     }
     wrap.appendChild(list);
 
-    if (entries.length > 3 && !searchExpanded && !allDiffActive) {
+    if (entries.length > PATCH_GROUP_FILE_PREVIEW_COUNT && !searchExpanded && !allDiffActive) {
       const remaining = countHiddenPatchGroupEntries(entries, visibleEntries);
       const toggle = el("button", { type: "button", className: "patchGroupFileToggle" });
-      toggle.textContent = fileListExpanded
-        ? getSafeUiText(i18n.patchShowFewerFiles, localization.defaults.patchShowFewerFiles)
-        : formatTemplate(getSafeUiText(i18n.patchShowMoreFiles, localization.defaults.patchShowMoreFiles), remaining);
-      toggle.title = toggle.textContent;
-      toggle.setAttribute("aria-expanded", fileListExpanded ? "true" : "false");
+      updatePatchGroupFileListToggle(toggle, fileListExpanded, remaining);
       toggle.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -13487,10 +15087,18 @@
     return wrap;
   }
 
+  function updatePatchGroupFileListToggle(toggle, expanded, remaining) {
+    toggle.textContent = expanded
+      ? getSafeUiText(i18n.patchShowFewerFiles, localization.defaults.patchShowFewerFiles)
+      : formatTemplate(getSafeUiText(i18n.patchShowMoreFiles, localization.defaults.patchShowMoreFiles), remaining);
+    toggle.title = toggle.textContent;
+    toggle.setAttribute("aria-expanded", String(expanded));
+  }
+
   function selectVisiblePatchGroupEntries(entries, fileListExpanded) {
     if (!Array.isArray(entries)) return [];
     if (fileListExpanded) return entries;
-    return entries.filter((entry, index) => index < 3 || isPatchGroupEntryExpanded(entry));
+    return entries.filter((entry, index) => index < PATCH_GROUP_FILE_PREVIEW_COUNT || isPatchGroupEntryExpanded(entry));
   }
 
   function countHiddenPatchGroupEntries(entries, visibleEntries) {
@@ -13502,7 +15110,7 @@
     let count = 0;
     for (const [index, entry] of entries.entries()) {
       const entryId = getPatchEntryId(entry);
-      const visible = index < 3 || (entryId && visibleIds.has(entryId));
+      const visible = index < PATCH_GROUP_FILE_PREVIEW_COUNT || (entryId && visibleIds.has(entryId));
       if (!visible) count += 1;
     }
     return count;
@@ -13619,8 +15227,8 @@
     button.setAttribute("aria-label", title);
     button.appendChild(el("span", { className: "patchGroupFilePath", textContent: title }));
     const counts = el("span", { className: "patchGroupFileCounts" });
-    counts.appendChild(renderSignedCountBadge(entry.added, "add"));
-    counts.appendChild(renderSignedCountBadge(entry.removed, "remove"));
+    counts.appendChild(renderSignedCountBadge(entry.added, "add", entry.statsAvailability?.added !== false));
+    counts.appendChild(renderSignedCountBadge(entry.removed, "remove", entry.statsAvailability?.removed !== false));
     button.appendChild(counts);
     const evidenceLabel = appendPatchEvidenceLabel(button, entry);
     if (evidenceLabel) button.setAttribute("aria-label", `${title} ${evidenceLabel}`);
@@ -13707,6 +15315,7 @@
     const ensurePatchBody = () => {
       if (!(body instanceof HTMLElement)) return;
       const renderEntry = resolvePatchEntryForDisplay(entry);
+      if (renderEntry?.detailsUnavailable) { populatePatchEntryBody(body, renderEntry, inferPatchLanguage(renderEntry)); return; }
       if (!deferOmittedDetails && entry && entry.detailsOmitted && !hasLoadedPatchEntryDetails(entry)) {
         if (patchEntryDetailsFailed.has(entryId)) {
           renderPatchEntryDetailsError(body, entry);
@@ -13780,8 +15389,8 @@
     summary.appendChild(pathWrap);
 
     const counts = el("div", { className: "patchEntryCounts" });
-    counts.appendChild(renderSignedCountBadge(entry.added, "add"));
-    counts.appendChild(renderSignedCountBadge(entry.removed, "remove"));
+    counts.appendChild(renderSignedCountBadge(entry.added, "add", entry.statsAvailability?.added !== false));
+    counts.appendChild(renderSignedCountBadge(entry.removed, "remove", entry.statsAvailability?.removed !== false));
     summary.appendChild(counts);
     summary.appendChild(renderPatchFileHistoryButton(entry));
     details.appendChild(summary);
@@ -13930,6 +15539,9 @@
     body.classList.remove("patchEntryBody-deferred");
     body.classList.add("patchEntryBody-rendering");
     body.dataset.deferredState = "rendering";
+    if (entry?.detailsUnavailable) {
+      body.appendChild(renderPatchDiffUnavailable(entry)); finalizeDeferredPatchEntryBody(body, entry); return;
+    }
 
     if (entry && entry.detailsOmitted && !hasLoadedPatchEntryDetails(entry)) {
       renderPatchEntryDetailsLoading(body, entry);
@@ -14177,6 +15789,7 @@
 
   function populatePatchEntryBody(body, entry, entryLanguage) {
     if (!(body instanceof HTMLElement)) return;
+    if (entry?.detailsUnavailable) { body.replaceChildren(renderPatchDiffUnavailable(entry)); return; }
 
     if (entry && entry.detailsOmitted) {
       body.appendChild(renderLazyDetailsPlaceholder());
@@ -14451,8 +16064,16 @@
     return highlightedLines;
   }
 
-  function renderSignedCountBadge(value, kind) {
+  function renderPatchDiffUnavailable(entry) {
+    return el("div", { className: "toolCardSecondary", textContent: entry.detailsUnavailable === "limit" ? i18n.patchDiffLimit : i18n.patchDiffUnavailable });
+  }
+
+  function renderSignedCountBadge(value, kind, available = true) {
     const badge = el("span", { className: `patchCountBadge patchCountBadge-${kind}` });
+    if (!available) {
+      badge.textContent = "—"; badge.title = kind === "add" ? i18n.patchAddedUnavailable : i18n.patchRemovedUnavailable;
+      badge.setAttribute("aria-label", badge.title); return badge;
+    }
     const safeValue = Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0;
     badge.textContent = `${kind === "add" ? "+" : "-"}${safeValue}`;
     return badge;
@@ -14820,6 +16441,23 @@
   }
 
   function resolveToolPresentation(item) {
+    if (item.advisor) {
+      const statuses = {
+        called: i18n.claudeAdvisorCalled,
+        reviewed: i18n.claudeAdvisorReviewed,
+        redacted: i18n.claudeAdvisorRedacted,
+        declined: i18n.claudeAdvisorDeclined,
+        unavailable: i18n.claudeAdvisorUnavailable,
+      };
+      if (Object.hasOwn(statuses, item.advisor.status)) {
+        return {
+          toolKind: "agent",
+          title: i18n.claudeAdvisorTitle,
+          primaryText: statuses[item.advisor.status],
+          secondaryText: item.advisor.truncated ? i18n.claudeAdvisorTruncated : "",
+        };
+      }
+    }
     const raw = item && item.presentation && typeof item.presentation === "object" ? item.presentation : null;
     const toolKind =
       raw && typeof raw.toolKind === "string" && raw.toolKind.trim().length > 0 ? raw.toolKind.trim() : "unknown";
@@ -14935,15 +16573,42 @@
     return placeholder;
   }
 
-  function renderNote(item, cardKey) {
+  function getNoteContent(item) {
     const historyIncomplete = item && item.noticeKind === "historyIncomplete";
-    const noteTitle = historyIncomplete ? getSafeUiText(i18n.historyIncompleteTitle, localization.defaults.historyIncompleteTitle) : item && item.title;
-    const noteText = historyIncomplete ? getSafeUiText(i18n.historyIncompleteMessage, localization.defaults.historyIncompleteMessage) : item && item.text;
+    const antigravityPartial = item && item.noticeKind === "antigravityPartial";
+    let noteTitle = historyIncomplete ? getSafeUiText(i18n.historyIncompleteTitle, localization.defaults.historyIncompleteTitle)
+      : antigravityPartial ? getSafeUiText(i18n.antigravityPartialTitle, localization.defaults.antigravityPartialTitle) : item && item.title;
+    let noteText = historyIncomplete ? getSafeUiText(i18n.historyIncompleteMessage, localization.defaults.historyIncompleteMessage)
+      : antigravityPartial ? getSafeUiText(i18n.antigravityPartialMessage, localization.defaults.antigravityPartialMessage) : item && item.text;
+    const notice = item?.claudeNotice;
+    const pluginNote = notice?.kind === "pluginNote";
+    if (pluginNote) {
+      if (!normalizeClaudeTranscriptNoticeId(notice.id) || typeof notice.body !== "string") return null;
+      noteTitle = getSafeUiText(i18n.claudePluginNote, localization.defaults.claudePluginNote);
+      noteText = notice.body;
+    } else if (notice?.kind === "modelFallback") {
+      if (typeof notice.originalModel !== "string" || typeof notice.fallbackModel !== "string") return null;
+      noteTitle = getSafeUiText(i18n.claudeModelFallback, localization.defaults.claudeModelFallback);
+      const key = notice.reason === "highDemand" ? "claudeModelFallbackHighDemand"
+        : notice.reason === "unavailable" ? "claudeModelFallbackUnavailable"
+        : notice.reason === "lastResort" ? "claudeModelFallbackLastResort" : "claudeModelFallbackOther";
+      noteText = formatTemplate(getSafeUiText(i18n[key], localization.defaults[key]), notice.originalModel, notice.fallbackModel);
+    }
+    return { title: noteTitle, text: noteText, pluginNote };
+  }
+
+  function renderNote(item, cardKey) {
+    const content = getNoteContent(item);
+    if (!content) return null;
+    const { title: noteTitle, text: noteText, pluginNote } = content;
+    const notice = item?.claudeNotice;
     const row = el("div", { className: "row tool" });
     const bubble = el("div", { className: "bubble tool" });
+    if (pluginNote) bubble.dataset.progressId = notice.id;
     applyTimelineCardWidthState(bubble, cardKey);
     applyBookmarkMetadata(bubble, item);
     const title = el("div", { className: "metaLine" });
+    if (pluginNote) title.dataset.pageSearchIgnore = "true";
     const titleText = el("span", {});
     titleText.textContent = noteTitle ? String(noteTitle) : i18n.noteTitle || localization.defaults.noteTitle;
     title.appendChild(titleText);
@@ -14953,9 +16618,15 @@
     title.appendChild(headerActions);
     bubble.appendChild(title);
     if (noteText) {
-      const textBlock = el("div", { className: "textBlock" });
+      const textBlock = el("div", { className: pluginNote ? "textBlock claudePluginNoteBody" : "textBlock" });
       textBlock.textContent = String(noteText);
       bubble.appendChild(textBlock);
+    }
+    if (pluginNote && notice.truncated === true) {
+      const truncated = el("div", { className: "toolCardSecondary" });
+      truncated.dataset.pageSearchIgnore = "true";
+      truncated.textContent = getSafeUiText(i18n.claudePluginNoteTruncated, localization.defaults.claudePluginNoteTruncated);
+      bubble.appendChild(truncated);
     }
     row.appendChild(bubble);
     return row;
@@ -15248,6 +16919,7 @@
   }
 
   function getMessageTextToRender(item, role) {
+    if (item.codexAnswerRestricted === true) return i18n.codexAnswerRestricted;
     if (role === "user" && !showDetails) {
       if (typeof item.requestText === "string" && item.requestText.trim()) return item.requestText;
       return item.text || "";
@@ -15259,6 +16931,10 @@
     const role = item && typeof item.role === "string" ? item.role : "";
     if (role === "user" || role === "assistant" || role === "developer") return role;
     return "assistant";
+  }
+
+  function isClaudeCompactSummary(item) {
+    return item?.type === "message" && item.role === "user" && item.isClaudeCompactSummary === true;
   }
 
   function canRenderMessage(item) {
@@ -15277,7 +16953,11 @@
     const type = item && typeof item.type === "string" && item.type.trim() ? item.type.trim() : "item";
     const safeIndex = Number.isInteger(itemIndex) && itemIndex >= 0 ? itemIndex : 0;
     if (type === "claudeProgress" && normalizeClaudeProgressId(item.progressId)) return `claude-progress:${item.progressId}`;
+    if (type === "note" && normalizeClaudeTranscriptNoticeId(item.claudeNotice?.id)) return `claude-notice:${item.claudeNotice.id}`;
+    if (type === "tool" && typeof item.advisor?.id === "string" && /^claude-advisor:[0-9]+:[0-9]+$/u.test(item.advisor.id)) return item.advisor.id;
+    if (type === "antigravityProgress" && normalizeAntigravityProgressId(item.progressId)) return `antigravity-progress:${item.progressId}`;
     if (type === "claudeQueuedInput" && normalizeClaudeQueuedInputId(item.inputId)) return `claude-input:${item.inputId}`;
+    if (type === "claudeVoiceCall" && normalizeClaudeVoiceCallId(item.voiceCallId)) return `claude-voice-call:${item.voiceCallId}`;
     if (type === "taskNotification" && typeof item.notificationId === "string" && /^ctn-[a-f0-9]{32}$/u.test(item.notificationId)) return `claude-notification:${item.notificationId}`;
     if (type === "message" && item && typeof item.messageIndex === "number") return `message:${item.messageIndex}`;
     if ((type === "crossSessionMessage" || type === "taskNotification") && item && typeof item.messageIndex === "number") {
@@ -15452,6 +17132,7 @@
     element.dataset.bookmarked = bookmarked ? "true" : "false";
     if (item && item.type === "message") element.dataset.timeGuideRole = getMessageRole(item);
     else if (item?.type === "claudeQueuedInput") element.dataset.timeGuideRole = "user";
+    else if (item?.type === "antigravityProgress" && item.kind === "queuedInput") element.dataset.timeGuideRole = "user";
     else delete element.dataset.timeGuideRole;
     element.classList.toggle("bookmarked", bookmarked);
     element.classList.toggle("nativeBookmarked", nativeBookmarkedKeys.has(key));
@@ -15535,27 +17216,27 @@
 
   function buildMessageNavMap(items) {
     const navMap = new Map();
-    const indexesByRole = { user: [], assistant: [] };
+    const messagesByRole = { user: [], assistant: [] };
     for (const item of items) {
       if (!canRenderMessage(item)) continue;
       const role = getMessageRole(item);
       if (role !== "user" && role !== "assistant") continue;
       if (typeof item.messageIndex !== "number") continue;
-      indexesByRole[role].push(item.messageIndex);
-      navMap.set(item.messageIndex, { showNav: true, role, prevIndex: null, nextIndex: null });
+      messagesByRole[role].push(item);
     }
 
-    // Keep per-message navigation available even when same-role messages are consecutive.
     for (const role of ["user", "assistant"]) {
-      const indexes = indexesByRole[role];
-      for (let i = 0; i < indexes.length; i += 1) {
-        const messageIndex = indexes[i];
-        navMap.set(messageIndex, {
-          showNav: true,
-          role,
-          prevIndex: i > 0 ? indexes[i - 1] : null,
-          nextIndex: i + 1 < indexes.length ? indexes[i + 1] : null,
-        });
+      const messages = messagesByRole[role];
+      let prevIndex = null;
+      for (const item of messages) {
+        navMap.set(item.messageIndex, { showNav: true, role, prevIndex, nextIndex: null });
+        if (!isClaudeCompactSummary(item)) prevIndex = item.messageIndex;
+      }
+      let nextIndex = null;
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const item = messages[i];
+        navMap.get(item.messageIndex).nextIndex = nextIndex;
+        if (!isClaudeCompactSummary(item)) nextIndex = item.messageIndex;
       }
     }
     return navMap;
@@ -15635,6 +17316,8 @@
     selectedMessageIndex = messageIndex;
     expandedMessageIndexes.add(messageIndex);
     expandCrossSessionMessageForReveal(messageIndex);
+    const voice = model?.items?.find(item => item.type === "claudeVoiceCall" && item.messageIndex === messageIndex);
+    if (voice && normalizeClaudeVoiceCallId(voice.voiceCallId)) expandedClaudeVoiceCallIds.add(voice.voiceCallId);
     ensureTurnExpandedForReveal(getTurnIdForMessageIndex(messageIndex), { render: false });
     render();
     const elTarget = document.getElementById(`msg-${messageIndex}`);
@@ -15652,6 +17335,7 @@
     }
     const elTarget = document.getElementById(`patch-group-${itemIndex}`);
     if (!elTarget) return;
+    openAntigravityEditRecords(elTarget);
     elTarget.classList.add("highlight");
     elTarget.scrollIntoView({ block: "center" });
     setTimeout(() => {
@@ -15682,6 +17366,7 @@
     render();
     const nextPatch = findPatchTargetElement(target);
     const elTarget = nextPatch && (nextPatch.entry || nextPatch.group);
+    openAntigravityEditRecords(elTarget);
     if (!elTarget) {
       if (typeof target.messageIndex === "number") revealMessage(target.messageIndex, finish);
       else finish();
@@ -16368,7 +18053,8 @@
       caseSensitive: value.caseSensitive === true,
       ...(typeof preferredMessageIndex === "number" ? { preferredMessageIndex } : {}),
       ...(value.autoOpen === false ? { autoOpen: false } : {}),
-      ...(normalizeClaudeProgressId(value.preferredProgressId) ? { preferredProgressId: value.preferredProgressId } : {}),
+      ...(normalizeClaudeProgressId(value.preferredProgressId) || normalizeClaudeTranscriptNoticeId(value.preferredProgressId)
+        ? { preferredProgressId: value.preferredProgressId } : {}),
       ...(normalizeClaudeQueuedInputId(value.preferredInputId) ? { preferredInputId: value.preferredInputId } : {}),
     };
   }
@@ -18027,6 +19713,7 @@
       return;
     }
 
+    hideTurnQuotaTooltip();
     if (branchOverlayOpen) closeBranchOverlay({ restoreFocus: false, restorePageSearch: false });
     if (agentRunsOverlayOpen) closeAgentRunsOverlay({ restoreFocus: false });
     if (isImagePreviewOpen()) closeImagePreview();
