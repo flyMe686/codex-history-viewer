@@ -3,7 +3,7 @@
   "displayName": "%ext.displayName%",
   "description": "%ext.description%",
   "icon": "resources/extension-icon.png",
-  "version": "3.0.2",
+  "version": "99.0.0",
   "publisher": "hiztam",
   "author": "HizTam",
   "license": "MIT",

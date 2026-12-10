@@ -2,7 +2,7 @@
 
 Browse, search, and organize past Codex CLI, Claude Code, and Antigravity sessions. Resume sessions through supported editor extensions or prepared CLI commands.
 
-Version **3.0.2** (2026-12-02).
+Version **99.0.0**.
 
 ![Codex History Viewer screenshot](media/screenshot.png)
 
@@ -379,7 +379,7 @@ See the [Command Reference](docs/commands.md) for view buttons, context menus, a
 - If the official Codex extension stops reopening a session, try `Developer: Reload Webviews`, then `Developer: Restart Extension Host`, then `Developer: Reload Window`.
 - **Move to Archive** and **Move to Codex History** use the official Codex provider when available. Moving archived sessions back to normal history can fall back to a filesystem move if needed.
 
-## What's New in 3.0.2
+## Highlights from Upstream 3.0.2
 
 - Added an optional filter to hide metadata-only Codex sessions from History.
 - Added a Session Viewer card that points to available details or explains why the timeline is empty.

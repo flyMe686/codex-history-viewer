@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [99.0.0] - 2026-12-10
+
+- Merged upstream updates through 3.0.2, including Antigravity history support, optional SQLite caching, and the metadata-only Codex session filter.
+
 ## [3.0.2] - 2026-12-02
 
 ### Added
